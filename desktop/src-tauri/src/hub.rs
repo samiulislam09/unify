@@ -187,11 +187,11 @@ impl Hub {
     }
 }
 impl Hub {
-    #[cfg(not(test))]
+    #[cfg(any(not(test), target_os = "macos"))]
     fn write_clipboard(&self, s: &str) -> bool {
         platform::write(s)
     }
-    #[cfg(test)]
+    #[cfg(all(test, not(target_os = "macos")))]
     fn write_clipboard(&self, _: &str) -> bool {
         true
     }

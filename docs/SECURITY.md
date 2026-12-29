@@ -12,6 +12,8 @@ This is a development build pending independent review. Use test devices and non
 
 ## Local data
 
+When a running phone sync regains focus it checks the [Android copy timestamp](https://developer.android.com/reference/android/content/ClipDescription#getTimestamp()). It ignores entries older than the current session, entries copied before per-device permission was enabled, previously seen entries and copies at least 60 seconds old. Incoming clips are tagged to prevent forwarding them on a later focus change.
+
 Clipboard text is never written to Unify's database or diagnostic output. One pending text per peer is kept briefly for reconnect. Platform-marked sensitive entries are skipped on capture. Secret filtering is heuristic, can miss passwords or suppress legitimate source code and is independently configurable. Clipboard history from the operating system or other apps is outside this protection.
 
 Notification forwarding is opt-in on both ends. Source apps are individually allowlisted. Previews, private content and DND overrides default off. Native OS notifications can remain after the app clears its in-memory inbox. Enabling notification access for a peer also authorizes supported dismissal and reply actions. The desktop stores device metadata, filenames, sizes, timestamps and transfer outcomes locally. Clear transfer history in Transfers or Files. Trust metadata relies on user-profile and application sandbox protections. Android backup is disabled.

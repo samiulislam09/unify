@@ -3,7 +3,8 @@ use std::ffi::{c_char, CStr};
 extern "C" {
     fn unify_power() -> i32;
     fn unify_read() -> *mut c_char;
-    #[cfg(not(test))]
+    #[cfg(any(not(test), target_os = "macos"))]
+    #[cfg_attr(test, link_name = "unify_test_private_pasteboard")]
     fn unify_write(s: *const c_char) -> bool;
     fn free(p: *mut std::ffi::c_void);
     #[cfg(target_os = "macos")]
@@ -15,7 +16,7 @@ pub fn status() -> Value {
     let p = unsafe { unify_power() };
     json!({"battery":if p<0{None}else{Some(p%1000)},"charging":p>=1000,"network":"LAN"})
 }
-#[cfg(not(test))]
+#[cfg(any(not(test), target_os = "macos"))]
 pub fn write(s: &str) -> bool {
     std::ffi::CString::new(s).is_ok_and(|v| unsafe { unify_write(v.as_ptr()) })
 }

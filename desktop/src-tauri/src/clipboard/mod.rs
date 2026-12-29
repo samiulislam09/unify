@@ -22,6 +22,11 @@ pub struct Clock {
     last: String,
 }
 impl Clock {
+    #[cfg(test)]
+    pub fn matches(&self, text: &str) -> bool {
+        self.last == hash(text)
+    }
+
     pub fn accept(&mut self, t: u64, id: &str, text: &str) -> bool {
         let next = (t, id.to_owned());
         if next <= self.stamp || now().saturating_sub(t) > 60000 || t > now() + 10000 {

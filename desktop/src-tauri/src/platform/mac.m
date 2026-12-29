@@ -24,14 +24,33 @@ char *unify_read(void) {
     return strdup(s.UTF8String);
   }
 }
+static bool write_text(NSPasteboard *pb, NSString *text) {
+  if (!text)
+    return false;
+  [pb clearContents];
+  return [pb setString:text forType:NSPasteboardTypeString];
+}
+
 bool unify_write(const char *s) {
   @autoreleasepool {
-    NSPasteboard *pb = NSPasteboard.generalPasteboard;
-    [pb clearContents];
-    return [pb setString:[NSString stringWithUTF8String:s]
-                 forType:NSPasteboardTypeString];
+    return write_text(NSPasteboard.generalPasteboard,
+                      [NSString stringWithUTF8String:s]);
   }
 }
+
+// The Rust test target uses a private board so it never overwrites the user's
+// clipboard. Exercise the same native write and verify what AppKit returns.
+bool unify_test_private_pasteboard(const char *s) {
+  @autoreleasepool {
+    NSPasteboard *pb = NSPasteboard.pasteboardWithUniqueName;
+    NSString *text = [NSString stringWithUTF8String:s];
+    bool ok = write_text(pb, text) &&
+              [[pb stringForType:NSPasteboardTypeString] isEqualToString:text];
+    [pb releaseGlobally];
+    return ok;
+  }
+}
+
 int unify_power(void) {
   @autoreleasepool {
     CFTypeRef blob = IOPSCopyPowerSourcesInfo();

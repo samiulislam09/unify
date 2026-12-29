@@ -543,7 +543,11 @@ mod emulator {
                 sleep(Duration::from_millis(100)).await;
             }
             loop {
-                if h.clock.lock().stamp.0 > 0 {
+                ensure!(
+                    !task.is_finished(),
+                    "phone disconnected before sending its clipboard"
+                );
+                if h.clock.lock().matches("Android বাংলা 🟢") {
                     break;
                 }
                 sleep(Duration::from_millis(100)).await;

@@ -40,7 +40,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onWindowFocusChanged(focus: Boolean) {
         super.onWindowFocusChanged(focus)
-        app.focused = focus
-        if (focus) app.refresh()
+        app.windowFocusChanged(focus)
     }
 }

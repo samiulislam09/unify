@@ -2,7 +2,8 @@ package com.unify
 
 import android.content.*
 import androidx.test.platform.app.InstrumentationRegistry
-import com.unify.clipboard.read
+import com.unify.clipboard.isKeyboard
+import com.unify.clipboard.plainText
 import com.unify.core.Unify
 import org.junit.*
 import org.junit.Assert.*
@@ -18,7 +19,7 @@ class InteropTest {
         file.delete()
         val activity =
             inst.startActivitySync(
-                Intent(app, Probe::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                Intent(app, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
         fun waitUntil(label: String, condition: () -> Boolean) {
             repeat(160) {
@@ -31,15 +32,25 @@ class InteropTest {
         assumeIsolated(app)
         try {
             inst.runOnMainSync {
-                app.focused = true
                 app.start()
                 app.pair(invite, "")
             }
             waitUntil("pairing") { app.ui.value.online.isNotEmpty() }
+            val keyboard = isKeyboard(app)
+            // The test APK has a different UID. Only the selected default IME should
+            // be able to send the copy before the fixture yields focus.
             inst.runOnMainSync {
-                app.cm.setPrimaryClip(ClipData.newPlainText("test", "Android বাংলা 🟢"))
+                activity.startActivity(Intent(inst.context, CopyFixture::class.java))
             }
-            waitUntil("desktop reply") { read(app.cm) == "Desktop বাংলা 🟢" }
+            waitUntil("external app focus") { !activity.hasWindowFocus() }
+            if (keyboard) {
+                waitUntil("background delivery") {
+                    !activity.hasWindowFocus() &&
+                        app.cm.primaryClip?.plainText() == "Desktop বাংলা 🟢"
+                }
+            }
+            waitUntil("return to Unify") { activity.hasWindowFocus() }
+            waitUntil("desktop reply") { app.cm.primaryClip?.plainText() == "Desktop বাংলা 🟢" }
             waitUntil("incoming file") { app.files.items.value.isNotEmpty() }
             val job = app.files.items.value.values.first()
             inst.runOnMainSync { app.files.accept(job.id) }

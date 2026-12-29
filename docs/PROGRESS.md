@@ -1,4 +1,4 @@
-# Unify 0.1.0 progress
+# Unify progress
 
 A developer preview with working native applications. No physical device behavior is marked hardware validated. The emulator is a test environment.
 
@@ -11,7 +11,7 @@ A developer preview with working native applications. No physical device behavio
 | Pinned TLS, proof of possession, token consumption, trust and rejection | Automated tests passed | Rust tests include a live handshake with wrong certificate and unregistered device rejection, plus SQLite revocation. Emulator test includes Android Keystore authentication. |
 | QR camera, mDNS, private IPv6, manual override, dynamic IPs | Hardware validation required | Implemented. Test harness injects an invitation and uses emulator loopback. No physical scan or LAN validation. |
 | Heartbeat, retry, permissions, tray, autostart, sleep and wake | Hardware validation required | Backoff bounds tested. Network changes and long-running recovery need testing. Android service startup observed. Restart after Android reboot is manual. |
-| Clipboard text, Unicode, loop and conflict handling, filters | Automated tests passed | Rust and Android unit tests plus bidirectional WSS exchange. Desktop pasteboard write is replaced by a test sink during the emulator test. |
+| Clipboard text, Unicode, loop and conflict handling, filters | Automated tests passed | Rust and Android unit tests plus bidirectional WSS exchange. The emulator test uses a second app to copy and a private macOS pasteboard for native write verification. |
 | macOS pasteboard, Windows clipboard listener, multiple desktops | Hardware validation required | Native adapters implemented. Each desired connection is paired directly. |
 | Streaming files, integrity, filenames and cancellation | Automated tests passed | Rust unit tests and 1,300,033-byte HTTPS download and upload via Android MediaStore. Large files, permissions, user cancellation mid-network and full disks still need hardware checks. |
 | Pickers, drag and drop, Android share sheet, progress, history and auto-accept | Hardware validation required | Implemented. Desktop destination configurable. Android writes to Download/Unify. |
@@ -25,7 +25,7 @@ A developer preview with working native applications. No physical device behavio
 ## Test record
 
 - Rust default suite passed 10 tests. The separate opt-in emulator test also passed.
-- Android JVM suite passed 4 tests. Both instrumentation probe modes passed. The interop test passed with the final debug APK.
+- Android JVM suite passed 5 tests. Both instrumentation probe modes passed. The interop test passed with the final debug APK.
 - The Android welcome and active pairing views were checked on the emulator. The desktop dashboard was checked in an isolated frontend preview. Native macOS UI runtime and keychain prompts still require validation.
 - Gradle warns about deprecated build features. Kotlin warns about a legacy phone state callback and parameter names. Rustls warns about its classical ring provider. No claim of a production security audit.
 

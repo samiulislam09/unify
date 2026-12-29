@@ -9,7 +9,7 @@ adb devices
 bash scripts/interop.sh emulator-5554
 ```
 
-The interop test launches an isolated host on loopback ports 46191 and 46192. A one-use test invitation reaches the emulator through adb, with automatic approval confined to Rust test code. It uses Android Keystore and an ephemeral Rust identity. A focused Android test activity copies Unicode text, Rust receives the event and sends a reply, and Android verifies the actual clipboard. Rust substitutes an in-memory sink for the native pasteboard. The test sends a 1,300,033-byte file to Android and returns it through HTTPS. The emulator deletes its test download. Local samples remain under the ignored Cargo target directory.
+The interop test launches an isolated host on loopback ports 46191 and 46192. A one-use test invitation reaches the emulator through adb, with automatic approval confined to Rust test code. It uses Android Keystore and an ephemeral Rust identity. A test-only activity running under a separate Android UID takes focus and copies Unicode text. With another keyboard selected, Unify must recover the copy on return. With Unify Keyboard selected, the reply must arrive before the test activity gives back focus. Rust verifies the exact content hash. On macOS the native writer targets a temporary private NSPasteboard and reads the value back, preserving the user's general pasteboard. Other desktops use a test sink. The test sends a 1,300,033-byte file to Android and returns it through HTTPS. The emulator deletes its test download. Local samples remain under the ignored Cargo target directory.
 
 ## Clipboard probe
 
@@ -27,7 +27,7 @@ Build and install using [Development](DEVELOPMENT.md). Record device model, OS v
 - [ ] Pair with the physical QR camera, reject an unexpected request and retry with a new QR. Confirm an expired or replayed QR fails. Match identity IDs. Check a second desktop using a .unify file.
 - [ ] Confirm no content moves without approval. Reopen apps to verify Keychain, Windows credential store and Android Keystore persistence. Revoke on each side while connected and offline. Check permission toggles with queued clipboard text.
 - [ ] Try private Wi-Fi, Ethernet to Wi-Fi, hotspot, multiple adapters, an address change and blocked multicast. Check auto-reconnect after sleep, Wi-Fi loss and a desktop restart. Check idle battery use and CPU over an hour.
-- [ ] In Notes or Notepad copy Bengali text, emoji, multiline code and a URL. Paste on Android without opening Unify. Select the optional IME and copy from another Android app. Confirm one update and no ping-pong. Repeat with the regular keyboard and confirm the restriction. Check marked-sensitive clips, OTPs, secrets, over-limit content and simultaneous edits.
+- [ ] In Notes or Notepad copy Bengali text, emoji, multiline code and a URL. Paste on Android without opening Unify. Select the optional IME and copy from another Android app. Confirm one update and no ping-pong. Repeat with the regular keyboard. Return to Unify within 60 seconds and verify delivery. Repeat after waiting 65 seconds and verify the expired copy is ignored. Reopen Unify after a desktop copy and confirm that it does not echo. Check marked-sensitive clips, OTPs, secrets, over-limit content and simultaneous edits.
 - [ ] Transfer an empty file, multiple files, a large video, duplicate names and a Unicode filename. Cancel at half progress and repeat with connectivity loss or insufficient storage. Check no partial file is published. Try the Android share sheet and desktop drag and drop.
 
 ```sh

@@ -57,7 +57,9 @@ class Unify : Application() {
     private val failures = mutableMapOf<String, Int>()
     private val retries = mutableMapOf<String, Job>()
     lateinit var identity: Identity
-    var focused = false
+    private val copies = CopyWindow()
+    private var focused = false
+    private var focusCheck: Job? = null
     var initialized = false
     private val listener = ClipboardManager.OnPrimaryClipChangedListener { capture() }
     private val network =
@@ -82,7 +84,9 @@ class Unify : Application() {
         scope.launch {
             try {
                 identity = withContext(Dispatchers.IO) { Identity() }
-                ui.value = ui.value.copy(peers = db.peers())
+                val peers = db.peers()
+                peers.forEach { copies.permission(it.id, it.clipboard, 0) }
+                ui.value = ui.value.copy(peers = peers)
                 initialized = true
                 refresh()
                 if (ui.value.active) ui.value.peers.forEach { connect(it.id) }
@@ -96,7 +100,10 @@ class Unify : Application() {
 
     fun toggle(key: String) {
         prefs.edit().putBoolean(key, !flag(key)).apply()
-        if (key == "clipboard" || key == "filter") pending.clear()
+        if (key == "clipboard" || key == "filter") {
+            pending.clear()
+            copies.start(now())
+        }
         refresh()
     }
 
@@ -111,6 +118,7 @@ class Unify : Application() {
     fun start() {
         if (ui.value.active) return
         ui.value = ui.value.copy(active = true)
+        copies.start(now())
         cm.addPrimaryClipChangedListener(listener)
         net.registerDefaultNetworkCallback(network)
         if (net.activeNetwork == null) discovery.start()
@@ -126,6 +134,7 @@ class Unify : Application() {
                 status = emptyMap(),
             )
         runCatching { net.unregisterNetworkCallback(network) }
+        focusCheck?.cancel()
         cm.removePrimaryClipChangedListener(listener)
         discovery.stop()
         links.values.forEach {
@@ -204,6 +213,7 @@ class Unify : Application() {
     }
 
     fun save(p: Peer) {
+        copies.permission(p.id, p.clipboard, now())
         ui.value = ui.value.copy(peers = ui.value.peers.filterNot { it.id == p.id } + p)
         links[p.id]?.peer = p
         if (!p.clipboard) pending.remove(p.id)
@@ -212,6 +222,7 @@ class Unify : Application() {
     }
 
     fun remove(id: String) {
+        copies.permission(id, false, now())
         links.remove(id)?.apply {
             send("device.revoke")
             stop()
@@ -229,7 +240,21 @@ class Unify : Application() {
         scope.launch { db.remove(id) }
     }
 
-    fun capture() {
+    fun windowFocusChanged(hasFocus: Boolean) {
+        focused = hasFocus
+        focusCheck?.cancel()
+        if (!hasFocus) return
+        refresh()
+        // Android does not replay callbacks missed while another app held focus.
+        // Give the window manager time to grant clipboard access before checking.
+        focusCheck =
+            scope.launch {
+                delay(120)
+                if (focused) capture(recovering = true)
+            }
+    }
+
+    private fun capture(recovering: Boolean = false) {
         if (
             !ui.value.active ||
                 !flag("clipboard") ||
@@ -237,15 +262,36 @@ class Unify : Application() {
                 access(focused, isKeyboard(this)) == Access.ReceiveOnly
         )
             return
-        val s = runCatching { read(cm) }.getOrNull()
-        if (s == null || !allowed(s, flag("filter"))) {
+        val clip =
+            runCatching {
+                    val description = cm.primaryClipDescription ?: return
+                    if (recovering && !copies.fresh(description.timestamp, now())) return
+                    if (!description.canForward()) {
+                        pending.clear()
+                        return
+                    }
+                    cm.primaryClip
+                }
+                .getOrNull() ?: return
+        // The clipboard may have changed between the metadata check and read.
+        val t = clip.description.timestamp.takeIf { it > 0 } ?: if (recovering) return else now()
+        if (!copies.fresh(t, now())) return
+        copies.observed(t)
+        val targets = ui.value.peers.filter { it.clipboard && copies.eligible(it.id, t) }
+        if (targets.isEmpty()) return
+        val s = clip.plainText()
+        if (!clip.description.canForward() || s == null || !allowed(s, flag("filter"))) {
             pending.clear()
+            if (recovering) note("Clipboard skipped by privacy or text rules")
             return
         }
-        val t = now()
         val key = uid()
         if (!clock.accept(t, key, s)) return
-        for (p in ui.value.peers.filter { it.clipboard }) {
+        note(
+            if (targets.any { it.id in ui.value.online }) "Sending clipboard…"
+            else "Clipboard waiting for a connection"
+        )
+        for (p in targets) {
             val e =
                 event(
                     identity.id,
@@ -260,7 +306,11 @@ class Unify : Application() {
         }
         scope.launch {
             delay(60000)
-            pending.entries.removeAll { it.value.optString("id") == key }
+            if (pending.entries.removeAll { it.value.optString("id") == key }) {
+                note(
+                    "Clipboard expired. Check the connection and clipboard permissions on both devices."
+                )
+            }
         }
     }
 
@@ -295,7 +345,7 @@ class Unify : Application() {
             return
         if (clock.accept(e.getLong("timestamp"), key, s)) {
             try {
-                cm.setPrimaryClip(ClipData.newPlainText("Unify", s))
+                cm.setPrimaryClip(receivedClip(s))
                 pending.clear()
                 note("Received clipboard text")
             } catch (_: Exception) {

@@ -37,6 +37,28 @@ class WireTest {
     }
 
     @Test
+    fun missedCopyOnlyWhileAllowed() {
+        val window = CopyWindow()
+        window.start(1000)
+        window.permission("mac", true, 1100)
+        assertFalse(window.fresh(0, 1200))
+        assertFalse(window.fresh(900, 1200))
+        assertFalse(window.eligible("mac", 1050))
+        assertTrue(window.fresh(1200, 61199))
+        assertFalse(window.fresh(1200, 61200))
+        assertTrue(window.eligible("mac", 1200))
+        window.observed(1200)
+        assertFalse(window.fresh(1200, 5000))
+        assertFalse(window.fresh(6000, 5000))
+        window.permission("mac", false, 2100)
+        assertFalse(window.eligible("mac", 2200))
+        window.permission("mac", true, 2300)
+        assertFalse(window.eligible("mac", 2200))
+        window.start(3000)
+        assertFalse(window.fresh(2900, 3100))
+    }
+
+    @Test
     fun capabilities() {
         assertEquals(Access.ReceiveOnly, access(false, false))
         assertEquals(Access.Keyboard, access(false, true))

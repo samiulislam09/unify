@@ -170,6 +170,29 @@ fun Home(a: MainActivity, app: Unify) {
                         }
                     when (page) {
                         0 -> {
+                            if (state.active && state.peers.isNotEmpty()) {
+                                Panel {
+                                    Heading("Phone to computer")
+                                    val automatic = isKeyboard(a)
+                                    Hint(
+                                        when {
+                                            !app.flag("clipboard") -> "Text sync is off."
+                                            state.peers.none { it.clipboard } ->
+                                                "Allow clipboard access in Device permissions."
+                                            automatic ->
+                                                "Unify Keyboard is selected. Copies can sync in the background."
+                                            else ->
+                                                "Copy text, then open Unify within a minute to sync it. Your current keyboard keeps background copies private."
+                                        }
+                                    )
+                                    TextButton(onClick = { page = 2 }) {
+                                        Text(
+                                            if (automatic) "Clipboard settings"
+                                            else "Set up background sync"
+                                        )
+                                    }
+                                }
+                            }
                             if (state.active)
                                 Panel {
                                     Heading("Pair a computer")
@@ -349,7 +372,7 @@ fun Home(a: MainActivity, app: Unify) {
                                     if (isKeyboard(a))
                                         "Unify Keyboard is selected. Automatic background sending is available while sync is running."
                                     else
-                                        "Automatic sending only while Unify has focus. Receiving can work in the background."
+                                        "Keep your usual keyboard and return to Unify within a minute of copying. Tap the running notification to open it. For background sending, select Unify Keyboard below."
                                 )
                                 Heading("Enhanced clipboard")
                                 Hint(

@@ -8,6 +8,18 @@ import org.junit.Test
 
 class ProbeTest {
     @Test
+    fun remoteAndConfidentialClipsAreNeverForwarded() {
+        assertFalse(receivedClip("remote").description.canForward())
+        val clip = ClipData.newPlainText("test", "local")
+        assertTrue(clip.description.canForward())
+        clip.description.extras =
+            android.os.PersistableBundle().apply {
+                putBoolean("android.content.extra.IS_SENSITIVE", true)
+            }
+        assertFalse(clip.description.canForward())
+    }
+
+    @Test
     fun backgroundRead() {
         val inst = InstrumentationRegistry.getInstrumentation()
         val ctx = inst.targetContext
@@ -21,7 +33,7 @@ class ProbeTest {
         }
         assertTrue(activity.hasWindowFocus())
         cm.setPrimaryClip(ClipData.newPlainText("test", "Unify বাংলা"))
-        assertEquals("Unify বাংলা", read(cm))
+        assertEquals("Unify বাংলা", cm.primaryClip?.plainText())
         inst.uiAutomation.performGlobalAction(
             android.accessibilityservice.AccessibilityService.GLOBAL_ACTION_HOME
         )
@@ -30,7 +42,7 @@ class ProbeTest {
         }
         Thread.sleep(500)
         assertFalse(activity.hasWindowFocus())
-        assertEquals(isKeyboard(ctx), read(cm) == "Unify বাংলা")
+        assertEquals(isKeyboard(ctx), cm.primaryClip?.plainText() == "Unify বাংলা")
         inst.runOnMainSync { activity.finish() }
     }
 }
