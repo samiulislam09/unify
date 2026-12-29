@@ -1,0 +1,15 @@
+.DS_Store
+.local/
+**/.gradle/
+**/.kotlin/
+**/build/
+**/local.properties
+**/node_modules/
+**/target/
+**/dist/
+**/gen/schemas/
+.idea/
+*.jks
+*.keystore
+*.pem
+*.p12
