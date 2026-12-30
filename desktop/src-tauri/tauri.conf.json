@@ -1,6 +1,6 @@
 {
   "productName": "Unify",
-  "version": "0.1.0",
+  "version": "0.4.0",
   "identifier": "com.unify.continuity",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -33,5 +33,14 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ]
+  },
+  "plugins": {
+    "updater": {
+      "requireSignedVersion": true,
+      "endpoints": [
+        "https://github.com/samiulislam09/unify/releases/latest/download/latest.json"
+      ],
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDFCM0Y0NTZCQ0VEN0UzREIKUldUYjQ5Zk9hMFUvRytlbTdkbnEwaGVRZnQxd2hZS0lWcXlCdjVQbFhFdFVGSGR1TUxWKzA4VjgK"
+    }
   }
 }

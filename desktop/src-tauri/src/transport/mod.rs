@@ -1,5 +1,6 @@
 use crate::security::*;
 use crate::*;
+use clipboard::picture;
 use futures_util::{SinkExt, StreamExt};
 use std::net::{IpAddr, SocketAddr};
 use tokio::{
@@ -36,7 +37,9 @@ async fn read<S: AsyncRead + AsyncWrite + Unpin>(ws: &mut Ws<S>) -> Result<Event
 fn caps() -> Vec<String> {
     vec![
         "clipboard".into(),
+        picture::CAP.into(),
         "files".into(),
+        "phone.v1".into(),
         "status".into(),
         "notifications".into(),
         "calls".into(),
@@ -44,8 +47,17 @@ fn caps() -> Vec<String> {
 }
 pub async fn listen(h: Arc<Hub>) {
     let permits = Arc::new(Semaphore::new(32));
+    let mut last = now();
+    let mut previous = vec![];
     loop {
-        let interfaces = discovery::interfaces();
+        let vpn = h.db.lock().settings.vpn;
+        let interfaces = discovery::interfaces(vpn);
+        if previous != interfaces || now().abs_diff(last) > 18000 {
+            previous = interfaces.clone();
+            h.rescan();
+        }
+        last = now();
+        let mut failed = vec![];
         {
             let mut bound = h.bound.lock();
             bound.retain(|ip, t| {
@@ -74,7 +86,9 @@ pub async fn listen(h: Arc<Hub>) {
                         let (conn, file) =
                             tokio::select! {s=ws.accept()=>(s,false),s=http.accept()=>(s,true)};
                         let Ok((tcp, remote)) = conn else { break };
-                        if !discovery::local(remote.ip()) {
+                        if !discovery::local(remote.ip())
+                            && !(state.db.lock().settings.vpn && discovery::vpn(remote.ip()))
+                        {
                             continue;
                         }
                         if now() > last + 1000 {
@@ -104,8 +118,11 @@ pub async fn listen(h: Arc<Hub>) {
                     }
                 });
                 h.bound.lock().insert(ip, task.abort_handle());
+            } else {
+                failed.push(ip.to_string());
             }
         }
+        *h.bind_errors.lock() = failed;
         h.out.lock().retain(|_, e| e.timestamp + 60000 > now());
         file_transfer::expire(&h);
         sleep(Duration::from_secs(6)).await;
@@ -210,6 +227,12 @@ async fn server<S: AsyncRead + AsyncWrite + Unpin>(h: Arc<Hub>, socket: S) -> Re
             p = db.peers.get(id).context("removed")?.clone();
             ensure!(p.key == req.get("key"));
         }
+        if let Some(offers) = req.payload["caps"].as_array() {
+            p.caps = caps()
+                .into_iter()
+                .filter(|c| offers.iter().any(|v| v == c))
+                .collect();
+        }
         p.seen = now();
         db.save(p.clone())?;
     }
@@ -279,6 +302,7 @@ pub async fn dial(h: Arc<Hub>, mut p: Peer, token: String) -> Result<()> {
                 host: p.host,
                 port: p.port,
                 seen: p.seen,
+                caps: p.caps,
                 ..old.clone()
             };
         }
@@ -291,7 +315,12 @@ fn delay(fails: u32) -> u64 {
 }
 pub async fn reconnect(h: Arc<Hub>) {
     let mut retry = HashMap::<String, (u32, u64)>::new();
+    let mut epoch = h.epoch();
     loop {
+        if epoch != h.epoch() {
+            epoch = h.epoch();
+            retry.clear()
+        }
         let peers: Vec<_> =
             h.db.lock()
                 .peers
@@ -347,19 +376,41 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
     let mut interval = tokio::time::interval(Duration::from_secs(15));
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut seen = VecDeque::new();
+    let mut last_status = Value::Null;
+    let mut picture = picture::Assembly::default();
     let mut last = now();
     let mut count = 0;
     loop {
         tokio::select! {
         _=interval.tick()=>{
+        picture.expire();
         if !h.live.lock().get(id).is_some_and(|v|v.serial==serial&&now()<v.at+50000){break}
-        h.send(id,"connection.ping",json!({}));h.send(id,"device.status",platform::status());
+        h.send(id,"connection.ping",json!({}));let status=platform::status(); if status!=last_status && h.send(id,"device.status",status.clone()){last_status=status;}
         let clip=h.out.lock().get(id).cloned();if let Some(e)=clip{if e.timestamp+60000>now(){h.dispatch(e);}}
         },
-        msg=rx.recv()=>{let Some(e)=msg else{break};
+        msg=rx.recv()=>{let Some(mut e)=msg else{break};
         if !h.live.lock().get(id).is_some_and(|v|v.serial==serial){break}
-        if e.kind=="clipboard.updated"{let db=h.db.lock();if !db.settings.clipboard||!db.peers.get(id).is_some_and(|p|p.clipboard)||!clipboard::allowed(e.get("content"),db.settings.filter)||!h.out.lock().get(id).is_some_and(|pending|pending.id==e.id&&pending.timestamp+60000>now()){continue}}
-        if send(&mut ws,&e).await.is_err(){break}
+        if e.kind=="clipboard.updated"{
+          let pending=h.out.lock();
+          let Some(current)=pending.get(id).filter(|v|v.id==e.id && v.timestamp+60000>now()) else{continue};
+          e=current.clone();
+        }
+        let image=e.kind=="clipboard.updated"&&e.get("mimeType")==picture::MIME;
+        if e.kind=="clipboard.updated"{
+          let db=h.db.lock();
+          if !db.settings.clipboard||!db.peers.get(id).is_some_and(|p|p.clipboard)||
+            (image&&(!db.settings.images||!p.caps.iter().any(|cap|cap==picture::CAP)))||
+            (!image&&!clipboard::allowed(e.get("content"),db.settings.filter))||
+            !h.out.lock().get(id).is_some_and(|pending|pending.id==e.id&&pending.timestamp+60000>now()){continue}
+        }
+        if image{
+            let mut return_from_session=false;
+            for part in picture::parts(&e){
+                if !h.out.lock().get(id).is_some_and(|pending|pending.id==e.id && pending.timestamp+60000>now()){break}
+                if send(&mut ws,&part).await.is_err(){return_from_session=true; break}
+            }
+            if return_from_session{break}
+        }else if send(&mut ws,&e).await.is_err(){break}
         },
         msg=ws.next()=>{
         let Some(Ok(msg))=msg else{break};
@@ -367,12 +418,17 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
         let Message::Text(data)=msg else{break};let Ok(e)=serde_json::from_str::<Event>(&data) else{break};
         if !e.valid(id,&h.me.id){break}
         if now()>last+1000{count=0;last=now()}count+=1;if count>50{break}
-        if !h.live.lock().get_mut(id).is_some_and(|v|{v.at=now();v.serial==serial}){break}
+        if !h.live.lock().get_mut(id).is_some_and(|v|{if v.serial!=serial{return false} v.at=now();true}){break}
         if seen.contains(&e.id)&&e.kind!="clipboard.updated"{continue}
         seen.push_front(e.id.clone());seen.truncate(512);
         let peer=h.db.lock().peers.get(id).cloned();let Some(peer)=peer else{break};
         if e.kind=="device.revoke"{let _=h.revoke(id);break}
-        h.on_event(&peer,&e);
+        if e.kind=="clipboard.image"{
+          let settings=h.db.lock().settings.clone();
+          if peer.clipboard && peer.caps.iter().any(|c|c==picture::CAP) && settings.clipboard && settings.images {
+            match picture.push(e){Ok(Some(clip))=>h.on_event(&peer,&clip),Ok(None)=>{},Err(_)=>picture=Default::default()}
+          }else{picture=Default::default()}
+        }else{h.on_event(&peer,&e);}
         }
         }
     }
@@ -386,6 +442,7 @@ async fn session<S: AsyncRead + AsyncWrite + Unpin>(
         }
     };
     if current {
+        h.phones.lock().remove(id);
         file_transfer::disconnect(&h, id);
         h.note("Device disconnected");
         let mut db = h.db.lock();
@@ -496,8 +553,13 @@ mod emulator {
         let listener = TcpListener::bind("127.0.0.1:46191").await?;
         let http = TcpListener::bind("127.0.0.1:46192").await?;
         let file_hub = h.clone();
-        let file_task = tokio::spawn(async move {
-            for _ in 0..2 {
+        let mut file_task = tokio::spawn(async move {
+            let bodies = match std::env::var("UNIFY_PHONE_TEST").as_deref() {
+                Ok("1") => 4,
+                Ok("2") => 3,
+                _ => 2,
+            };
+            for _ in 0..bodies {
                 let (conn, _) = http.accept().await?;
                 let tls = file_hub.me.tls.accept(conn).await?;
                 file_transfer::serve(file_hub.clone(), tls).await?;
@@ -509,6 +571,8 @@ mod emulator {
         std::fs::create_dir_all(&folder)?;
         h.db.lock().configure(Settings {
             folder: received.to_string_lossy().to_string(),
+            images: true,
+            history: true,
             ..Default::default()
         })?;
         let invite = Invite {
@@ -529,9 +593,32 @@ mod emulator {
         let task = tokio::spawn(async move {
             let (conn, _) = listener.accept().await?;
             let tls = hub.me.tls.accept(conn).await?;
+            let mut first = tokio::spawn(server(hub.clone(), tls));
+            loop {
+                if first.is_finished() {
+                    return first.await?;
+                }
+                if hub
+                    .phones
+                    .lock()
+                    .values()
+                    .any(|p| p.link == "https://example.org/reconnect")
+                {
+                    first.abort();
+                    let _ = (&mut first).await;
+                    hub.live.lock().clear();
+                    hub.phones.lock().clear();
+                    break;
+                }
+                sleep(Duration::from_millis(50)).await;
+            }
+            let (conn, _) = listener.accept().await?;
+            let tls = hub.me.tls.accept(conn).await?;
             server(hub, tls).await
         });
-        let result = timeout(Duration::from_secs(110), async {
+        let folders_only = std::env::var("UNIFY_PHONE_TEST").as_deref() == Ok("2");
+        let interactive = folders_only || std::env::var("UNIFY_PHONE_TEST").as_deref() == Ok("1");
+        let result = timeout(Duration::from_secs(if interactive{480}else{130}), async {
             loop {
                 if let Some(p) = h.pairing.lock().pending.take() {
                     let _ = p.answer.send(true);
@@ -547,6 +634,11 @@ mod emulator {
                     !task.is_finished(),
                     "phone disconnected before sending its clipboard"
                 );
+                if h.phones.lock().values().any(|p|p.link=="https://example.org/unify"){
+                    let id=h.live.lock().keys().next().unwrap().clone();
+                    phone::command(&h,&id,&json!({"op":"phone.link","data":{"value":"https://example.org/phone"}}))?;
+                    h.phones.lock().get_mut(&id).unwrap().link.clear();
+                }
                 if h.clock.lock().matches("Android বাংলা 🟢") {
                     break;
                 }
@@ -572,7 +664,12 @@ mod emulator {
                 }
                 sleep(Duration::from_millis(100)).await;
             }
-            file_task.await??;
+            if !interactive{(&mut file_task).await??;}else{
+              while !received.join(&name).exists()||!h.jobs.lock().is_empty(){
+                ensure!(!task.is_finished()&&!file_task.is_finished(),"lost connection during transfer");
+                sleep(Duration::from_millis(80)).await;
+              }
+            }
             ensure!(std::fs::read(received.join(&name))? == sample);
             ensure!(
                 h.db.lock()
@@ -582,6 +679,75 @@ mod emulator {
                     .count()
                     == 2
             );
+            loop {
+                ensure!(!task.is_finished(), "disconnected before image copy");
+                if h.db.lock().revision >= 3 {
+                    break;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
+            let entry = h.db.lock().entries("Image")?.remove(0);
+            let id = entry["id"].as_str().unwrap();
+            let image = h.db.lock().recall(id)?.1;
+            ensure!(image.len() > 256 * 1024);
+            let png = picture::parse(&decode(&image)?)?;
+            ensure!(png.width() == 512 && png.height() == 512);
+            h.restore(id)?;
+            let mut rng = rand::rng();
+            let mut bytes = image::RgbaImage::from_fn(600, 420, |_, _| {
+                image::Rgba([
+                    rand::Rng::random(&mut rng),
+                    rand::Rng::random(&mut rng),
+                    rand::Rng::random(&mut rng),
+                    255,
+                ])
+            });
+            bytes.put_pixel(0, 0, image::Rgba([21, 58, 123, 255]));
+            let encoded = encode(picture::fit(bytes.into())?);
+            ensure!(encoded.len() > 256 * 1024);
+            h.publish(picture::MIME, encoded);
+            while !h.out.lock().is_empty() {
+                ensure!(!task.is_finished(), "missing image ack");
+                sleep(Duration::from_millis(100)).await;
+            }
+            if interactive{
+               let peer=h.live.lock().keys().next().unwrap().clone();
+               let mut video=[false,false];let mut listed=false;let mut shots=false;
+               let mut tick=0;
+               eprintln!("Phone tools ready");
+               while !(listed&&(folders_only||video[0]&&video[1]&&shots)){
+                  ensure!(!task.is_finished(),"disconnected");
+                  let state=phone::command(&h,&peer,&json!({"op":"state"}))?;
+                  if let Some(session)=state["session"].as_str().filter(|v|!v.is_empty()){
+                     let camera=state["camera"]==true;
+                     if state["jpeg"].is_string(){
+                         if !video[camera as usize]{eprintln!("Received live JPEG, camera={camera}");video[camera as usize]=true;}
+                         phone::command(&h,&peer,&json!({"op":"screen.stop","data":{"session":session}}))?;
+                     }else{phone::command(&h,&peer,&json!({"op":"screen.watch","data":{"session":session}}))?;}
+                  }
+                  if !listed{
+                     if let Some(entry)=state["folder"]["entries"].as_array().and_then(|a|a.iter().find(|r|r["name"]=="Unify-demo.txt")){
+                        #[cfg(target_os="macos")]{
+                          let volume=finder::start(&h,&peer)?;
+                          let url=tauri::Url::parse(&volume.url)?;
+                          h.phones.lock().get_mut(&peer).unwrap().finder=Some(volume);
+                          let body=finder::tests::http(&url,"GET",&format!("{}Unify-demo.txt",url.path())).await?;
+                          ensure!(body.ends_with("test-folder\n"),"Finder read failed");
+                          eprintln!("Verified phone document over WebDAV");
+                        }
+                        phone::command(&h,&peer,&json!({"op":"folder.get","data":{"token":entry["token"]}}))?;
+                        listed=true;eprintln!("Requested synthetic file from shared folder");
+                     }else if tick%8==0 {phone::command(&h,&peer,&json!({"op":"folder.list","data":{"token":""}}))?;}
+                  }
+                  let pending=h.jobs.lock().values().find(|j|j.state=="Review"&&j.name.starts_with("Screenshot")).cloned();
+                  if let Some(j)=pending{file_transfer::accept(&h,&j.id)?;eprintln!("Screenshot offered");}
+                  if received.join("Screenshot_Unify.png").exists(){shots=true;}
+                  tick+=1;sleep(Duration::from_millis(400)).await;
+               }
+               file_task.await??;
+               ensure!(std::fs::read_to_string(received.join("Unify-demo.txt"))?.trim()=="test-folder");
+               h.send(&peer,"phone.link",json!({"value":"https://example.org/finished"}));
+            }
             Ok::<(), anyhow::Error>(())
         })
         .await;

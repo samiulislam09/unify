@@ -23,6 +23,22 @@ pub struct Settings {
     pub alerts: bool,
     pub filter: bool,
     pub folder: String,
+    #[serde(default)]
+    pub history: bool,
+    #[serde(default)]
+    pub images: bool,
+    #[serde(default)]
+    pub shortcut: bool,
+    #[serde(default)]
+    pub updates: bool,
+    #[serde(default)]
+    pub dropzone: bool,
+    #[serde(default)]
+    pub previews: bool,
+    #[serde(default)]
+    pub vpn: bool,
+    #[serde(default)]
+    pub watch: HashMap<String, String>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -31,18 +47,28 @@ impl Default for Settings {
             alerts: false,
             filter: true,
             folder: String::new(),
+            images: false,
+            shortcut: false,
+            updates: false,
+            dropzone: false,
+            previews: false,
+            vpn: false,
+            watch: Default::default(),
+            history: false,
         }
     }
 }
 pub struct Store {
-    db: Connection,
+    pub(crate) db: Connection,
+    pub(crate) vault: Option<clipboard::vault::Vault>,
+    pub revision: u64,
     pub peers: HashMap<String, Peer>,
     pub settings: Settings,
 }
 impl Store {
     pub fn open(path: &std::path::Path) -> Result<Self> {
         let db = Connection::open(path)?;
-        db.execute_batch("PRAGMA secure_delete=ON; CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY, data TEXT NOT NULL);CREATE TABLE IF NOT EXISTS history(t INTEGER, data TEXT NOT NULL);")?;
+        db.execute_batch("PRAGMA secure_delete=ON; PRAGMA foreign_keys=ON; CREATE TABLE IF NOT EXISTS pins(id TEXT PRIMARY KEY REFERENCES clips(id) ON DELETE CASCADE); CREATE TABLE IF NOT EXISTS clips(id TEXT PRIMARY KEY,t INTEGER NOT NULL,body BLOB NOT NULL,preview BLOB); CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY, data TEXT NOT NULL);CREATE TABLE IF NOT EXISTS history(t INTEGER, data TEXT NOT NULL);")?;
         let mut peers = HashMap::new();
         let mut settings = Settings::default();
         {
@@ -60,6 +86,8 @@ impl Store {
         }
         Ok(Self {
             db,
+            vault: None,
+            revision: 0,
             peers,
             settings,
         })
@@ -73,6 +101,13 @@ impl Store {
         Ok(())
     }
     pub fn configure(&mut self, s: Settings) -> Result<()> {
+        if s.history {
+            self.unlock()?;
+        }
+        if !s.history && self.settings.history {
+            self.discard("")?;
+            self.vault = None;
+        }
         self.db.execute(
             "INSERT OR REPLACE INTO records VALUES('settings',?)",
             [serde_json::to_string(&s)?],
@@ -83,6 +118,10 @@ impl Store {
     pub fn remove(&mut self, id: &str) -> Result<()> {
         self.db.execute("DELETE FROM records WHERE id=?", [id])?;
         self.peers.remove(id);
+        let mut s = self.settings.clone();
+        if s.watch.remove(id).is_some() {
+            self.configure(s)?;
+        }
         Ok(())
     }
     pub fn record(&self, data: Value) -> Result<()> {

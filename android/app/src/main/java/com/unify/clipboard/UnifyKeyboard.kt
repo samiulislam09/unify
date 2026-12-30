@@ -7,6 +7,28 @@ import android.view.inputmethod.InputMethodManager
 import android.widget.*
 
 class UnifyKeyboard : InputMethodService() {
+    companion object {
+        var current: UnifyKeyboard? = null
+            private set
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        current = this
+    }
+
+    override fun onDestroy() {
+        if (current === this) current = null
+        super.onDestroy()
+    }
+
+    fun type(text: String): Boolean {
+        if (!isInputViewShown || text.isEmpty() || text.length > 2048) return false
+        val input = currentInputEditorInfo?.inputType ?: return false
+        if ((input and 0xff0) in listOf(0x80, 0x90, 0xe0, 0x10)) return false
+        return currentInputConnection?.commitText(text, 1) == true
+    }
+
     private var shift = false
     private var symbols = false
 

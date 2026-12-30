@@ -8,6 +8,63 @@ import org.junit.Test
 
 class WireTest {
     @Test
+    fun smartActions() {
+        assertEquals(Smart.DIAL, smartAction("+8801712345678"))
+        assertEquals(Smart.ADDRESS, smartAction("12 Main Street, Leeds"))
+        assertEquals(Smart.WEB, smartAction("https://example.org"))
+        assertEquals(Smart.CODE, smartAction("const x = 3"))
+        assertNull(smartAction("123456"))
+        assertNull(smartAction("file:///private"))
+        assertNull(smartAction("https://user@example.org"))
+        assertEquals("let x = 1", cleanCode("\u0060\u0060\u0060js\nlet x = 1\n\u0060\u0060\u0060"))
+    }
+
+    @Test
+    fun releaseVersions() {
+        assertTrue(com.unify.core.newerVersion("v0.10.0", "0.4.0"))
+        for (tag in listOf("v0.4.0", "v0.3.9", "beta", "v1.2.3-rc", "2.2.2/other")) assertFalse(
+            com.unify.core.newerVersion(tag, "0.4.0")
+        )
+    }
+
+    @Test
+    fun screenshotsAndHandoff() {
+        assertTrue(com.unify.phone.screenshot("Screenshot_2026-02-26.png", "image/png"))
+        assertTrue(com.unify.phone.screenshot("Screen Capture 9.jpeg", "image/jpeg"))
+        assertFalse(com.unify.phone.screenshot("Other.png", "image/png"))
+        assertFalse(com.unify.phone.screenshot("Screenshot.pdf", "application/pdf"))
+        assertTrue(com.unify.phone.webLink("https://example.org/demo"))
+        for (url in
+            listOf(
+                "file:///local",
+                "https://someone@example.org/",
+                "javascript:alert(1)",
+                "http://",
+            )) assertFalse(com.unify.phone.webLink(url))
+    }
+
+    @Test
+    fun orderedImagePartsAreBoundedAndKeepTheOriginalCopyId() {
+        val clip = ClipValue(PNG, b64(ByteArray(400000) { it.toByte() }))
+        val original = clip.eventFor("phone", "mac", uid(), now())
+        val parts = imageParts(original).toList()
+        assertEquals(3, parts.size)
+        val reader = PictureAssembly()
+        assertTrue(runCatching { reader.part(parts[1]) }.isFailure)
+        assertNull(reader.part(parts[0]))
+        assertTrue(runCatching { reader.part(parts[2]) }.isFailure)
+        assertNull(reader.part(parts[1]))
+        val restored = reader.part(parts[2])!!
+        assertEquals(original.getString("id"), restored.getString("id"))
+        assertEquals(clip.content, restored.getJSONObject("payload").getString("content"))
+        parts[0].getJSONObject("payload").put("total", 17)
+        assertTrue(runCatching { reader.part(parts[0]) }.isFailure)
+        parts[0].getJSONObject("payload").put("total", 3)
+        parts[0].put("timestamp", now() - 61000)
+        assertTrue(runCatching { reader.part(parts[0]) }.isFailure)
+    }
+
+    @Test
     fun envelope() {
         val e = event("phone", "mac", "clipboard.updated", obj("content" to "বাংলা\n🎵"))
         assertTrue(valid(JSONObject(e.toString()), "phone", "mac"))

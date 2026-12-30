@@ -1,3 +1,5 @@
+pub mod picture;
+pub mod vault;
 use crate::protocol::*;
 use regex::Regex;
 use std::sync::LazyLock;

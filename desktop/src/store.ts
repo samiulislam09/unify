@@ -13,6 +13,7 @@ export interface Device {
   caps: string[];
 }
 export interface Peer {
+  heartbeat?: number;
   device: Device;
   online: boolean;
   status?: { battery?: number; charging?: boolean; network?: string };
@@ -28,12 +29,28 @@ export interface Job {
   started: number;
 }
 export interface Settings {
+  dropzone: boolean;
+  updates: boolean;
+  previews: boolean;
+  history: boolean;
+  images: boolean;
+  shortcut: boolean;
+  vpn: boolean;
+  watch: Record<string, string>;
   clipboard: boolean;
   filter: boolean;
   alerts: boolean;
   folder: string;
 }
 export interface State {
+  version: string;
+  discovery: boolean;
+  bindErrors: string[];
+  update?: { text: string; busy: boolean; version?: string };
+  os: string;
+  explorer: boolean;
+  quick: boolean;
+  revision: number;
   name: string;
   id: string;
   peers: Peer[];

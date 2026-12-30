@@ -8,6 +8,28 @@ import org.junit.Test
 
 class ProbeTest {
     @Test
+    fun quickShareChecksSelections() {
+        val a = android.net.Uri.parse("content://photos/a")
+        val b = android.net.Uri.parse("content://photos/b")
+        val request =
+            Intent(Intent.ACTION_SEND_MULTIPLE).apply {
+                putParcelableArrayListExtra(Intent.EXTRA_STREAM, arrayListOf(a, b))
+                clipData = ClipData.newRawUri("duplicate", a)
+            }
+        assertEquals(listOf(a, b), sharedUris(request))
+        for (uri in listOf("file:///local", "content://com.unify.clipboard/image")) {
+            val bad =
+                Intent(Intent.ACTION_SEND).putExtra(Intent.EXTRA_STREAM, android.net.Uri.parse(uri))
+            assertTrue(runCatching { sharedUris(bad) }.isFailure)
+        }
+        request.putParcelableArrayListExtra(
+            Intent.EXTRA_STREAM,
+            ArrayList((1..25).map { android.net.Uri.parse("content://photos/" + it) }),
+        )
+        assertTrue(runCatching { sharedUris(request) }.isFailure)
+    }
+
+    @Test
     fun remoteAndConfidentialClipsAreNeverForwarded() {
         assertFalse(receivedClip("remote").description.canForward())
         val clip = ClipData.newPlainText("test", "local")

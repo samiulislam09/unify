@@ -17,6 +17,7 @@ class SyncService : Service() {
 
     override fun onStartCommand(i: Intent?, flags: Int, id: Int): Int {
         if (i?.action == "stop") {
+            app.prefs.edit().putBoolean("running", false).apply()
             stopSelf()
             return START_NOT_STICKY
         }
@@ -55,6 +56,7 @@ class SyncService : Service() {
                 )
                 .build()
         startForeground(7, n)
+        app.prefs.edit().putBoolean("running", true).apply()
         app.start()
         calls.listen(true)
         return START_STICKY
@@ -64,5 +66,16 @@ class SyncService : Service() {
         calls.listen(false)
         app.stop()
         super.onDestroy()
+    }
+}
+
+class BootReceiver : android.content.BroadcastReceiver() {
+    override fun onReceive(context: android.content.Context, intent: Intent) {
+        if (intent.action != Intent.ACTION_BOOT_COMPLETED) return
+        val app = context.applicationContext as Unify
+        if (app.flag("boot") && app.flag("running")) {
+            runCatching { context.startForegroundService(Intent(context, SyncService::class.java)) }
+                .onFailure { app.note("Android blocked restart. Tap Start sync.") }
+        }
     }
 }

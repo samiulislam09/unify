@@ -7,6 +7,41 @@ use tokio::{
     time::timeout,
 };
 
+pub struct Partial {
+    pub peer: String,
+    sha: String,
+    size: u64,
+    name: String,
+    folder: PathBuf,
+    bytes: u64,
+    expires: u64,
+    file: tempfile::NamedTempFile,
+}
+fn destination(h: &Hub) -> Result<PathBuf> {
+    let location = h.db.lock().settings.folder.clone();
+    if location.is_empty() {
+        Ok(h.app
+            .as_ref()
+            .context("app")?
+            .path()
+            .download_dir()?
+            .join("Unify"))
+    } else {
+        Ok(PathBuf::from(location))
+    }
+}
+impl Partial {
+    fn matches(&self, j: &Job, folder: &std::path::Path) -> bool {
+        self.expires > now()
+            && self.folder == folder
+            && self.peer == j.peer
+            && self.name == j.name
+            && self.size == j.size
+            && self.sha == j.sha
+            && self.bytes > 0
+            && self.bytes < j.size
+    }
+}
 #[derive(Clone, Serialize)]
 pub struct Job {
     pub id: String,
@@ -69,6 +104,7 @@ pub fn disconnect(h: &Hub, peer: &str) {
     }
 }
 pub fn expire(h: &Hub) {
+    h.partials.lock().retain(|v| v.expires > now());
     let ids: Vec<_> = h
         .jobs
         .lock()
@@ -87,6 +123,17 @@ fn insert(h: &Hub, j: &Job) -> Result<()> {
     Ok(())
 }
 pub async fn offer(h: Arc<Hub>, peer: String, path: PathBuf) -> Result<()> {
+    offer_checked(h, peer, path, None).await
+}
+pub async fn offer_checked(
+    h: Arc<Hub>,
+    peer: String,
+    path: PathBuf,
+    watch: Option<&String>,
+) -> Result<()> {
+    if watch.is_some() {
+        ensure!(tokio::fs::symlink_metadata(&path).await?.is_file());
+    }
     let name = path
         .file_name()
         .context("missing filename")?
@@ -120,6 +167,12 @@ pub async fn offer(h: Arc<Hub>, peer: String, path: PathBuf) -> Result<()> {
         updated: now(),
     };
     ensure!(h.db.lock().peers.get(&j.peer).is_some_and(|p| p.files));
+    if let Some(dir) = watch {
+        ensure!(
+            h.db.lock().settings.watch.get(&j.peer) == Some(dir)
+                && h.live.lock().contains_key(&j.peer)
+        );
+    }
     insert(&h, &j)?;
     if !h.send(
         &j.peer,
@@ -133,23 +186,34 @@ pub async fn offer(h: Arc<Hub>, peer: String, path: PathBuf) -> Result<()> {
 }
 pub fn accept(h: &Hub, id: &str) -> Result<()> {
     let j = h.jobs.lock().get(id).cloned().context("unknown file")?;
-    let server =
+    let p =
         h.db.lock()
             .peers
             .get(&j.peer)
             .filter(|p| p.files)
             .context("not allowed")?
-            .cert
-            .is_empty();
+            .clone();
+    let server = p.cert.is_empty();
+    let offset = if j.incoming && p.caps.iter().any(|c| c == "phone.v1") {
+        let dir = destination(h)?;
+        h.partials
+            .lock()
+            .iter()
+            .find(|v| v.matches(&j, &dir))
+            .map_or(0, |p| p.bytes)
+    } else {
+        j.done
+    };
     let mut jobs = h.jobs.lock();
     let j = jobs.get_mut(id).context("ended")?;
     ensure!(j.state == "Offered" || j.state == "Review");
     j.state = "Accepted".into();
+    j.done = offset;
     j.updated = now();
     if server {
         j.ticket = uid() + &uid();
     }
-    let payload = json!({"id":id,"ticket":j.ticket});
+    let payload = json!({"id":id,"ticket":j.ticket,"offset":offset});
     let peer = j.peer.clone();
     drop(jobs);
     ensure!(h.send(&peer, "file.accept", payload));
@@ -185,7 +249,12 @@ pub fn event(h: &Arc<Hub>, p: &Peer, e: &Event) {
         if insert(h, &j).is_err() {
             return;
         }
-        if p.auto {
+        let requested = h
+            .phones
+            .lock()
+            .get_mut(&p.id)
+            .is_some_and(|v| v.requested(e));
+        if p.auto || requested {
             let _ = accept(h, id);
         } else {
             h.notify("Incoming file", "Review the file in Unify");
@@ -203,6 +272,13 @@ pub fn event(h: &Arc<Hub>, p: &Peer, e: &Event) {
             finish(h, id, "Complete")
         }
         "file.accept" if p.cert.is_empty() && !j.incoming && j.state == "Offered" => {
+            let offset = e.payload["offset"].as_u64().unwrap_or(0);
+            if offset > j.size {
+                return;
+            }
+            if let Some(job) = h.jobs.lock().get_mut(id) {
+                job.done = offset;
+            }
             let _ = accept(h, id);
         }
         "file.accept"
@@ -211,6 +287,11 @@ pub fn event(h: &Arc<Hub>, p: &Peer, e: &Event) {
                 && ((j.incoming && j.state == "Accepted")
                     || (!j.incoming && j.state == "Offered")) =>
         {
+            let offset = e.payload["offset"].as_u64().unwrap_or(0);
+            if offset > j.size || (j.incoming && offset != j.done) {
+                return;
+            }
+            j.done = offset;
             j.ticket = e.get("ticket").into();
             if !j.ticket.chars().all(|c| c.is_ascii_hexdigit() || c == '-') {
                 return;
@@ -285,7 +366,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(h: Arc<Hub>, mut s: S) -> 
         h.db.lock().peers.get(&j.peer).is_some_and(|p| p.files)
             && !j.ticket.is_empty()
             && j.ticket == ticket
-            && ((j.incoming && verb == "PUT" && length(&header) == Some(j.size))
+            && ((j.incoming && verb == "PUT" && length(&header) == Some(j.size - j.done))
                 || (!j.incoming && verb == "GET"))
             && begin(&h, id)
     );
@@ -294,7 +375,7 @@ pub async fn serve<S: AsyncRead + AsyncWrite + Unpin>(h: Arc<Hub>, mut s: S) -> 
  s.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await?;
  Ok(())
  }else{
- s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",j.size).as_bytes()).await?;
+ s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",j.size-j.done).as_bytes()).await?;
  transmit(&h,&j,&mut s).await
  }}.await;
     if res.is_err() {
@@ -307,14 +388,14 @@ async fn client(h: &Hub, p: &Peer, j: &Job) -> Result<()> {
     let mut s =
         transport::connect_tls(&p.host, p.port.checked_add(1).context("port")?, &p.cert).await?;
     let verb = if j.incoming { "GET" } else { "PUT" };
-    let size = if j.incoming { 0 } else { j.size };
+    let size = if j.incoming { 0 } else { j.size - j.done };
     s.write_all(format!("{verb} /file/{} HTTP/1.1\r\nHost: unify.local\r\nAuthorization: Bearer {}\r\nContent-Length: {size}\r\nConnection: close\r\n\r\n",j.id,j.ticket).as_bytes()).await?;
     if !j.incoming {
         transmit(h, j, &mut s).await?
     }
     let header = timeout(Duration::from_secs(30), headers(&mut s)).await??;
     if j.incoming {
-        ensure!(header.starts_with("HTTP/1.1 200 ") && length(&header) == Some(j.size));
+        ensure!(header.starts_with("HTTP/1.1 200 ") && length(&header) == Some(j.size - j.done));
         receive(h, j, &mut s).await?
     } else {
         ensure!(header.starts_with("HTTP/1.1 204 "));
@@ -324,19 +405,40 @@ async fn client(h: &Hub, p: &Peer, j: &Job) -> Result<()> {
 }
 async fn transmit<W: AsyncWrite + Unpin>(h: &Hub, j: &Job, s: &mut W) -> Result<()> {
     let mut file = File::open(&j.path).await?;
-    pump(h, j, &mut file, s).await?;
+    let mut digest = Sha256::new();
+    prefix(&mut file, j.done, &mut digest).await?;
+    pump_from(h, j, &mut file, s, digest).await?;
     s.flush().await?;
     Ok(())
 }
+async fn prefix<R: AsyncRead + Unpin>(input: &mut R, mut n: u64, sha: &mut Sha256) -> Result<()> {
+    let mut buf = vec![0; 131072];
+    while n > 0 {
+        let len = n.min(buf.len() as u64) as usize;
+        input.read_exact(&mut buf[..len]).await?;
+        sha.update(&buf[..len]);
+        n -= len as u64;
+    }
+    Ok(())
+}
+#[cfg(test)]
 async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     h: &Hub,
     j: &Job,
     r: &mut R,
     w: &mut W,
 ) -> Result<()> {
+    pump_from(h, j, r, w, Sha256::new()).await
+}
+async fn pump_from<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
+    h: &Hub,
+    j: &Job,
+    r: &mut R,
+    w: &mut W,
+    mut digest: Sha256,
+) -> Result<()> {
     let mut buf = vec![0; 131072];
-    let mut digest = Sha256::new();
-    let mut pos = 0;
+    let mut pos = j.done;
     while pos < j.size {
         update(h, j, pos)?;
         let len = (j.size - pos).min(buf.len() as u64) as usize;
@@ -350,37 +452,59 @@ async fn pump<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
     update(h, j, pos)
 }
 async fn receive<R: AsyncRead + Unpin>(h: &Hub, j: &Job, s: &mut R) -> Result<()> {
-    let location = h.db.lock().settings.folder.clone();
-    let folder = if location.is_empty() {
-        h.app
-            .as_ref()
-            .context("app")?
-            .path()
-            .download_dir()?
-            .join("Unify")
-    } else {
-        PathBuf::from(location)
-    };
+    let folder = destination(h)?;
     tokio::fs::create_dir_all(&folder).await?;
-    let part = folder.join(format!(".{}.part", uid()));
-    let mut file = File::create_new(&part).await?;
-    let res = pump(h, j, s, &mut file).await;
-    drop(file);
-    let result = if res.is_ok() && h.jobs.lock().contains_key(&j.id) {
-        tokio::fs::hard_link(&part, folder.join(&j.name))
-            .await
-            .map_err(anyhow::Error::from)
+    let tmp = if j.done > 0 {
+        let mut parts = h.partials.lock();
+        let index = parts
+            .iter()
+            .position(|v| v.matches(j, &folder) && v.bytes == j.done)
+            .context("expired partial")?;
+        parts.remove(index).file
     } else {
-        Err(anyhow::anyhow!("transfer failed"))
+        tempfile::Builder::new()
+            .prefix(".unify-")
+            .suffix(".part")
+            .tempfile_in(&folder)?
     };
-    let _ = tokio::fs::remove_file(part).await;
-    if result.is_ok() {
-        finish(h, &j.id, "Complete");
-        h.send(&j.peer, "file.complete", json!({"id":j.id}));
-    } else {
-        cancel(h, &j.id)
+    let mut file = File::from_std(tmp.reopen()?);
+    ensure!(file.metadata().await?.len() == j.done);
+    let mut digest = Sha256::new();
+    prefix(&mut file, j.done, &mut digest).await?;
+    let res = pump_from(h, j, s, &mut file, digest).await;
+    file.flush().await?;
+    let bytes = file.metadata().await?.len();
+    drop(file);
+    if res.is_err() || !h.jobs.lock().contains_key(&j.id) {
+        let permitted =
+            h.db.lock()
+                .peers
+                .get(&j.peer)
+                .is_some_and(|p| p.files && p.caps.iter().any(|c| c == "phone.v1"));
+        if permitted && bytes > 0 && bytes < j.size {
+            let mut cache = h.partials.lock();
+            cache.retain(|p| !p.matches(j, &folder));
+            if cache.len() >= 8 {
+                cache.remove(0);
+            }
+            cache.push(Partial {
+                peer: j.peer.clone(),
+                name: j.name.clone(),
+                size: j.size,
+                sha: j.sha.clone(),
+                folder,
+                bytes,
+                file: tmp,
+                expires: now() + 900000,
+            });
+            h.note("Transfer interrupted. Send the same file within 15 minutes to resume.")
+        }
+        anyhow::bail!("transfer interrupted")
     }
-    result
+    tmp.persist_noclobber(folder.join(&j.name))?;
+    finish(h, &j.id, "Complete");
+    h.send(&j.peer, "file.complete", json!({"id":j.id}));
+    Ok(())
 }
 #[cfg(test)]
 mod tests {
@@ -393,6 +517,53 @@ mod tests {
         assert!(safe("বাংলা.txt"));
         assert!(safe("company.pdf"));
         assert!(!safe("com1.txt"))
+    }
+    #[tokio::test]
+    async fn receive_resumes_verified_prefix() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut db = Store::open(std::path::Path::new(":memory:"))?;
+        db.settings.folder = dir.path().to_string_lossy().into();
+        let peer = Peer {
+            id: uid(),
+            name: "Test".into(),
+            os: "Android".into(),
+            key: uid(),
+            cert: String::new(),
+            host: String::new(),
+            port: 0,
+            caps: vec!["phone.v1".into()],
+            clipboard: false,
+            files: true,
+            alerts: false,
+            calls: false,
+            auto: false,
+            seen: now(),
+        };
+        db.save(peer.clone())?;
+        let h = Hub::new(security::test_id(), db, None);
+        let mut j = Job {
+            id: uid(),
+            peer: peer.id,
+            name: "sample".into(),
+            size: 6,
+            done: 0,
+            incoming: true,
+            state: "Transferring".into(),
+            started: now(),
+            sha: hash("abcdef"),
+            path: PathBuf::new(),
+            ticket: String::new(),
+            updated: now(),
+        };
+        insert(&h, &j)?;
+        assert!(receive(&h, &j, &mut &b"abc"[..]).await.is_err());
+        assert!(!dir.path().join("sample").exists());
+        j.done = h.partials.lock()[0].bytes;
+        assert_eq!(j.done, 3);
+        receive(&h, &j, &mut &b"def"[..]).await?;
+        assert_eq!(std::fs::read(dir.path().join("sample"))?, b"abcdef");
+        assert!(h.partials.lock().is_empty());
+        Ok(())
     }
     #[tokio::test]
     async fn integrity_and_cancel() {

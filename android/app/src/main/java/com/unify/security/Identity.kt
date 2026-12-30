@@ -54,6 +54,9 @@ fun localAddress(host: String): InetAddress {
     return InetAddress.getByName(host).also { a ->
         require(
             a.isSiteLocalAddress ||
+                (a is Inet4Address &&
+                    a.address[0].toInt() == 100 &&
+                    (a.address[1].toInt() and 255) in 64..127) ||
                 a.isLinkLocalAddress ||
                 (a is Inet6Address && (a.address[0].toInt() and 254) == 252)
         )

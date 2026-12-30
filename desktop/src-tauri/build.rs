@@ -5,6 +5,8 @@ fn main() {
             .flag("-fobjc-arc")
             .compile("unify_platform");
         println!("cargo:rustc-link-lib=framework=AppKit");
+        println!("cargo:rustc-link-lib=framework=ImageIO");
+        println!("cargo:rustc-link-lib=framework=CoreGraphics");
         println!("cargo:rustc-link-lib=framework=IOKit");
         println!("cargo:rerun-if-changed=src/platform/mac.m");
     }

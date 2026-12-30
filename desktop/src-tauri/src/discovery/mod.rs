@@ -8,13 +8,16 @@ pub fn local(ip: IpAddr) -> bool {
         IpAddr::V6(v) => v.is_unique_local(),
     }
 }
-pub fn interfaces() -> Vec<IpAddr> {
+pub fn vpn(ip: IpAddr) -> bool {
+    matches!(ip, IpAddr::V4(v) if v.octets()[0]==100 && (64..128).contains(&v.octets()[1]))
+}
+pub fn interfaces(include_vpn: bool) -> Vec<IpAddr> {
     let mut ips: Vec<_> = if_addrs::get_if_addrs()
         .unwrap_or_default()
         .into_iter()
-        .filter(|i| !i.name.starts_with("utun"))
+        .filter(|i| include_vpn || !i.name.starts_with("utun"))
         .map(|i| i.ip())
-        .filter(|i| local(*i))
+        .filter(|i| local(*i) || include_vpn && vpn(*i))
         .collect();
     ips.sort_by_key(|a| a.is_ipv6());
     ips.dedup();
@@ -26,6 +29,7 @@ pub async fn advertise(h: Arc<Hub>) -> Result<()> {
     let mut previous = vec![];
     let mut service = String::new();
     let rx = daemon.browse(SERVICE)?;
+    let mut epoch = h.epoch();
     loop {
         while let Ok(event) = rx.try_recv() {
             if let ServiceEvent::ServiceResolved(info) = event {
@@ -40,8 +44,16 @@ pub async fn advertise(h: Arc<Hub>) -> Result<()> {
                 }
             }
         }
-        let ips: Vec<_> = h.bound.lock().keys().copied().collect();
-        if ips != previous {
+        let lan = interfaces(false);
+        let ips: Vec<_> = h
+            .bound
+            .lock()
+            .keys()
+            .filter(|k| lan.contains(k))
+            .copied()
+            .collect();
+        if ips != previous || epoch != h.epoch() {
+            epoch = h.epoch();
             if !service.is_empty() {
                 let _ = daemon.unregister(&service);
             }
@@ -59,6 +71,8 @@ pub async fn advertise(h: Arc<Hub>) -> Result<()> {
             }
             previous = ips;
         }
+        h.discovery_ok
+            .store(!previous.is_empty(), std::sync::atomic::Ordering::Relaxed);
         h.found.lock().retain(|_, v| v.2 + 180000 > now());
         tokio::time::sleep(Duration::from_secs(4)).await;
     }

@@ -1,4 +1,5 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+ <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
  <uses-permission android:name="android.permission.INTERNET"/>
  <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/>
  <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE"/>
@@ -7,10 +8,26 @@
  <uses-permission android:name="android.permission.CAMERA"/>
  <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
  <uses-permission android:name="android.permission.READ_PHONE_STATE"/>
+ <uses-permission android:name="android.permission.ANSWER_PHONE_CALLS"/>
  <uses-feature android:name="android.hardware.camera" android:required="false"/>
  <uses-feature android:name="android.hardware.telephony" android:required="false"/>
  <queries><intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent></queries>
+ <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
  <application android:name=".core.Unify" android:label="Unify" android:icon="@mipmap/ic_launcher" android:allowBackup="false" android:usesCleartextTraffic="false" android:theme="@android:style/Theme.Material.Light.NoActionBar">
+  <receiver android:name=".services.BootReceiver" android:exported="false">
+   <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED"/></intent-filter>
+  </receiver>
+  <activity android:name=".phone.Webcam" android:exported="false"/>
+  <service android:name=".phone.ScreenService" android:foregroundServiceType="mediaProjection" android:exported="false"/>
+  <service android:name=".phone.TouchService" android:label="Unify gestures" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE" android:exported="true">
+    <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+    <meta-data android:name="android.accessibilityservice" android:resource="@xml/gestures"/>
+  </service>
+  <service android:name=".clipboard.SendTile" android:label="Send Clipboard" android:icon="@android:drawable/ic_menu_send" android:permission="android.permission.BIND_QUICK_SETTINGS_TILE" android:exported="true">
+   <intent-filter><action android:name="android.service.quicksettings.action.QS_TILE"/></intent-filter>
+  </service>
+  <activity android:name=".clipboard.SendCopy" android:taskAffinity="com.unify.sendtile" android:noHistory="true" android:excludeFromRecents="true" android:exported="false" android:theme="@android:style/Theme.Material.Light.Dialog"/>
+  <provider android:name=".clipboard.ImageProvider" android:authorities="com.unify.clipboard" android:exported="false" android:grantUriPermissions="true"/>
   <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTop">
    <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
    <intent-filter><action android:name="android.intent.action.SEND"/><action android:name="android.intent.action.SEND_MULTIPLE"/><category android:name="android.intent.category.DEFAULT"/><data android:mimeType="*/*"/></intent-filter>

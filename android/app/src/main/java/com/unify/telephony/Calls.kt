@@ -25,6 +25,7 @@ class Calls(val app: Unify) : PhoneStateListener() {
     override fun onCallStateChanged(state: Int, number: String?) {
         if (previous == state) return
         previous = state
+        app.actions.callState = state
         if (!app.flag("calls")) return
         val kind =
             when (state) {

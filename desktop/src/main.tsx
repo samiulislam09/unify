@@ -1,3 +1,6 @@
+import { invoke } from "@tauri-apps/api/core";
+import { PhoneTools } from "./PhoneTools";
+import { ClipboardHistory } from "./ClipboardHistory";
 import { createRoot } from "react-dom/client";
 import { useState, useEffect, type ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
@@ -41,6 +44,7 @@ const pages: [string, LucideIcon][] = [
   ["Devices", Smartphone],
   ["Clipboard", ClipboardList],
   ["Transfers", ArrowLeftRight],
+  ["Phone tools", Monitor],
   ["Notifications", Bell],
   ["Calls", Phone],
   ["Messages", MessageSquare],
@@ -319,26 +323,48 @@ function App() {
   const [message, setMessage] = useState("");
   useEffect(() => {
     void run("state");
-    const t = setInterval(() => {
-      if (!document.hidden) void run("state");
-    }, 1250);
+    let t: number;
+    const poll = () => {
+      window.clearTimeout(t);
+      if (document.hidden) return;
+      void run("state");
+      const state = useApp.getState();
+      const busy =
+        state.data?.jobs.length ||
+        state.data?.invite ||
+        state.data?.pending ||
+        state.data?.update?.busy ||
+        state.page === "Add device";
+      t = window.setTimeout(poll, busy ? 900 : 2500);
+    };
+    t = window.setTimeout(poll, 1250);
+    document.addEventListener("visibilitychange", poll);
     void isEnabled()
       .then(launch)
       .catch(() => {});
     const events = [
       listen<string>("navigate", (e) =>
-        go(e.payload === "files" ? "Transfers" : "Dashboard"),
+        go(
+          e.payload === "files"
+            ? "Transfers"
+            : e.payload === "history"
+              ? "Clipboard"
+              : e.payload === "phone"
+                ? "Phone tools"
+                : "Dashboard",
+        ),
       ),
       getCurrentWebview().onDragDropEvent((e) => {
         setDrag(e.payload.type === "over" || e.payload.type === "enter");
         if (e.payload.type === "drop") {
-          drop(e.payload.paths);
+          drop(e.payload.paths.slice(0, 24));
           go("Transfers");
         }
       }),
     ];
     return () => {
-      clearInterval(t);
+      window.clearTimeout(t);
+      document.removeEventListener("visibilitychange", poll);
       events.forEach((u) => u.then((f) => f()));
     };
   }, []);
@@ -349,6 +375,18 @@ function App() {
   useEffect(() => {
     document.querySelector("main")?.scrollTo(0, 0);
   }, [page]);
+  useEffect(() => {
+    if (!d?.quick) return;
+    void invoke<string[]>("request", { action: "take_share", args: {} })
+      .then((files) => {
+        if (files.length) {
+          drop((old) => Array.from(new Set([...old, ...files])).slice(0, 24));
+          go("Transfers");
+        }
+        void run("state");
+      })
+      .catch(() => useApp.setState({ error: "Could not open Quick Share." }));
+  }, [d?.quick]);
   if (!d)
     return (
       <div className="loading">
@@ -399,9 +437,15 @@ function App() {
     <>
       <Toggle
         title="Universal clipboard"
-        desc="Sync new text across allowed devices."
+        desc="Sync copies across devices with clipboard permission."
         on={d.settings.clipboard}
         flip={() => change("clipboard", !d.settings.clipboard)}
+      />
+      <Toggle
+        title="Include images"
+        desc="Enable on both devices. Images can be resized and are not scanned for secrets."
+        on={d.settings.images}
+        flip={() => change("images", !d.settings.images)}
       />
       <Toggle
         title="Filter likely secrets"
@@ -439,8 +483,8 @@ function App() {
         </span>
         <h2>Bring your devices together</h2>
         <p>
-          Copy text and share files across your phone and computers. No account
-          needed.
+          Copy text and images or share files across your phone and computers.
+          No account needed.
         </p>
         {add}
       </div>
@@ -460,7 +504,7 @@ function App() {
               key={name}
               onClick={() => go(name)}
               className={
-                (i === 7 ? "split " : "") + (page === name ? "active" : "")
+                (i === 8 ? "split " : "") + (page === name ? "active" : "")
               }
             >
               <Icon />
@@ -675,11 +719,24 @@ function App() {
           <>
             <div className="card">{settings}</div>
             <div className="card">
-              <h2>Automatic text sync</h2>
+              <Toggle
+                title="Global clipboard shortcut"
+                desc={
+                  d.os === "macos"
+                    ? "Open clipboard history with ⌘ Shift V."
+                    : "Open clipboard history with Ctrl Shift V."
+                }
+                on={d.settings.shortcut}
+                flip={() => change("shortcut", !d.settings.shortcut)}
+              />
+            </div>
+            <ClipboardHistory />
+            <div className="card">
+              <h2>Copy from Android</h2>
               <p>
-                Copy plain text, links or code up to 64 KiB. On Android,
-                automatic background sending requires selecting Unify Keyboard.
-                No clipboard history is stored.
+                With your usual keyboard, open Unify within one minute of
+                copying. Select Unify Keyboard for automatic background sending.
+                Use Quick Share for original files.
               </p>
             </div>
           </>
@@ -691,6 +748,27 @@ function App() {
               <h2>
                 {paths.length ? paths.length + " selected" : "Drop files here"}
               </h2>
+              {!!paths.length && (
+                <div className="share-files">
+                  {paths.map((path, index) => (
+                    <div className="row" key={path}>
+                      <div className="grow">
+                        <strong>{path.split(/[\\/]/).pop()}</strong>
+                        <p title={path}>{path}</p>
+                      </div>
+                      <button
+                        className="icon"
+                        aria-label="Remove file"
+                        onClick={() =>
+                          drop(paths.filter((_, i) => i !== index))
+                        }
+                      >
+                        <X />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
               {peer ? (
                 <div className="row">
                   <select
@@ -715,6 +793,25 @@ function App() {
                 <button className="link" onClick={() => drop([])}>
                   Clear selection
                 </button>
+              )}
+            </div>
+            <div className="card">
+              {d.os === "windows" ? (
+                <Toggle
+                  title="Quick Share in Explorer"
+                  desc="Add Quick Share with Unify to your file context menu for this account. Look under Show more options."
+                  on={d.explorer}
+                  flip={() => run("explorer", { enabled: !d.explorer })}
+                />
+              ) : (
+                <>
+                  <h2>Quick Share from Finder</h2>
+                  <p>
+                    Select files and choose Services → Quick Share with Unify,
+                    or Open With → Unify. Review the selection here before
+                    sending.
+                  </p>
+                </>
               )}
             </div>
             <h2>Transfers</h2>
@@ -794,19 +891,8 @@ function App() {
             </div>
           </>
         )}
-        {page === "Calls" && (
-          <div className="card">
-            <h2>Call notifications</h2>
-            <p>
-              Allow phone state under Sync on Android, then enable call state on
-              both devices. Unify reports ringing, active and ended calls.
-              Caller details, controls and Bluetooth audio are unavailable.
-            </p>
-            <button className="button" onClick={() => go("Devices")}>
-              Device permissions
-            </button>
-          </div>
-        )}
+        {page === "Phone tools" && <PhoneTools />}
+        {page === "Calls" && <PhoneTools calls />}
         {page === "Messages" && (
           <div className="card">
             <Empty icon={MessageSquare}>
@@ -816,46 +902,100 @@ function App() {
           </div>
         )}
         {page === "Settings" && (
-          <div className="card">
-            <div className="row">
-              <strong className="grow">Appearance</strong>
-              <select value={theme} onChange={(e) => mode(e.target.value)}>
-                <option value="system">System</option>
-                <option value="light">Light</option>
-                <option value="dark">Dark</option>
-              </select>
-            </div>
-            <Toggle
-              title="Launch at login"
-              desc="Closing the window keeps Unify in the system tray or menu bar."
-              on={startup}
-              flip={async () => {
-                try {
-                  await (startup ? disable() : enable());
-                  launch(await isEnabled());
-                } catch {
-                  useApp.setState({ error: "Startup permission unavailable." });
-                }
-              }}
-            />
-            <div className="row">
-              <div className="grow">
-                <strong>Download folder</strong>
-                <p>{d.settings.folder || "Downloads / Unify"}</p>
+          <>
+            <div className="card">
+              <div className="row">
+                <strong className="grow">Appearance</strong>
+                <select value={theme} onChange={(e) => mode(e.target.value)}>
+                  <option value="system">System</option>
+                  <option value="light">Light</option>
+                  <option value="dark">Dark</option>
+                </select>
               </div>
-              <button
-                className="button"
-                onClick={async () => {
-                  const path = await open({ directory: true });
-                  if (path) await change("folder", path);
+              {d.os === "macos" && (
+                <Toggle
+                  title="Smart Drop Zone"
+                  desc="Drag up to 24 files to the right edge of a display. Drop on a connected device to send immediately."
+                  on={!!d.settings.dropzone}
+                  flip={() => change("dropzone", !d.settings.dropzone)}
+                />
+              )}
+              <Toggle
+                title="Private VPN connections"
+                desc="Listen on private VPN interfaces, including 100.64.0.0/10. Pair on your local network first, then enter this computer’s VPN address on your phone."
+                on={d.settings.vpn}
+                flip={() => change("vpn", !d.settings.vpn)}
+              />
+              {d.settings.vpn && (
+                <p>Listening addresses · {d.ips.join(" · ")}</p>
+              )}
+              <Toggle
+                title="Launch at login"
+                desc="Closing the window keeps Unify in the system tray or menu bar."
+                on={startup}
+                flip={async () => {
+                  try {
+                    await (startup ? disable() : enable());
+                    launch(await isEnabled());
+                  } catch {
+                    useApp.setState({
+                      error: "Startup permission unavailable.",
+                    });
+                  }
                 }}
-              >
-                <FolderOpen />
-                Choose
-              </button>
+              />
+              <div className="row">
+                <div className="grow">
+                  <strong>Download folder</strong>
+                  <p>{d.settings.folder || "Downloads / Unify"}</p>
+                </div>
+                <button
+                  className="button"
+                  onClick={async () => {
+                    const path = await open({ directory: true });
+                    if (path) await change("folder", path);
+                  }}
+                >
+                  <FolderOpen />
+                  Choose
+                </button>
+              </div>
+              {alerts}
             </div>
-            {alerts}
-          </div>
+            <div className="card">
+              <h2>Updates · {d.version}</h2>
+              <Toggle
+                title="Automatic downloads"
+                desc="Check GitHub Releases daily while Unify runs. Signed updates install when you choose to restart."
+                on={!!d.settings.updates}
+                flip={() => change("updates", !d.settings.updates)}
+              />
+              <div className="row">
+                <p className="grow" role="status">
+                  {d.update?.version && "v" + d.update.version + " · "}
+                  {d.update?.text ||
+                    "Check manually or turn on automatic downloads."}
+                </p>
+                <button
+                  disabled={d.update?.busy}
+                  className="button"
+                  onClick={() => void run("check_update")}
+                >
+                  Check now
+                </button>
+                {d.update?.version && (
+                  <button
+                    className="button primary"
+                    onClick={() =>
+                      void run("install_update", { version: d.update?.version })
+                    }
+                  >
+                    Install and restart
+                  </button>
+                )}
+              </div>
+            </div>
+          </>
         )}
         {page === "Privacy" && (
           <>
@@ -880,7 +1020,27 @@ function App() {
         {page === "Diagnostics" && (
           <>
             <div className="card">
-              <h2>Local service</h2>
+              <div className="row">
+                <div className="grow">
+                  <h2>Local connection</h2>
+                  <p>
+                    {d.ips.length
+                      ? d.discovery
+                        ? "Listening and advertising on your network"
+                        : "Listening · Local discovery is starting or unavailable"
+                      : "Waiting for a private network"}
+                  </p>
+                </div>
+                <button className="button" onClick={() => run("rescan")}>
+                  Refresh discovery
+                </button>
+              </div>
+              {!!d.bindErrors?.length && (
+                <p role="alert">
+                  Could not listen on {d.bindErrors.join(", ")}. Check whether
+                  another app uses ports 46017 or 46018.
+                </p>
+              )}
               <p>Protocol 1 · _unify._tcp.local. · {d.nearby} discovered</p>
               <p>
                 {d.ips.length
@@ -888,6 +1048,64 @@ function App() {
                   : "No private network listeners. Check network access and ports 46017–46018."}
               </p>
               <p className="break-all">Identity · {d.id}</p>
+            </div>
+            <div className="card">
+              <h2>Device checks</h2>
+              {!d.peers.length && (
+                <p>
+                  Pair once using Add device. Future connections are automatic.
+                </p>
+              )}
+              {d.peers.map(({ device: p, online, heartbeat }) => (
+                <div className="row" key={p.id}>
+                  <i className={online ? "online" : ""} />
+                  <div className="grow">
+                    <strong>{p.name}</strong>
+                    <p>
+                      {online
+                        ? "Connected" +
+                          (heartbeat
+                            ? " · Last contact " +
+                              Math.max(
+                                0,
+                                Math.floor((Date.now() - heartbeat) / 1000),
+                              ) +
+                              "s ago"
+                            : "")
+                        : "Offline · Last seen " + when(p.seen)}
+                    </p>
+                    {!online && (
+                      <p>
+                        {p.os === "Android"
+                          ? "Start sync on the phone and tap Retry now. "
+                          : "Open Unify on both computers. "}
+                        Check the same private network and firewall. Guest
+                        networks can isolate devices.
+                      </p>
+                    )}
+                    {(!p.clipboard || !d.settings.clipboard) && (
+                      <p>
+                        Clipboard paused{" "}
+                        {d.settings.clipboard
+                          ? "for this device."
+                          : "on this computer."}
+                      </p>
+                    )}
+                    {!p.files && (
+                      <p>File sharing is disabled for this device.</p>
+                    )}
+                  </div>
+                  <button className="link" onClick={() => go("Devices")}>
+                    Permissions
+                  </button>
+                </div>
+              ))}
+              {d.peers.some((p) => p.device.os === "Android") && (
+                <p>
+                  Using TypeMate AI? Tap Send Clipboard or open Unify within a
+                  minute after copying on Android.
+                </p>
+              )}
             </div>
             <h2>Recent activity</h2>
             <div className="card">{activity}</div>

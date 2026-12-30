@@ -5,7 +5,7 @@ import android.net.nsd.*
 import com.unify.security.localAddress
 
 @Suppress("DEPRECATION")
-class Discovery(ctx: Context, val onFound: (String, String, Int) -> Unit) :
+class Discovery(ctx: Context, val onError: () -> Unit, val onFound: (String, String, Int) -> Unit) :
     NsdManager.DiscoveryListener {
     private val m = ctx.getSystemService(NsdManager::class.java)
     private val queue = java.util.concurrent.ConcurrentLinkedQueue<NsdServiceInfo>()
@@ -13,6 +13,7 @@ class Discovery(ctx: Context, val onFound: (String, String, Int) -> Unit) :
 
     fun start() {
         runCatching { m.discoverServices("_unify._tcp.", NsdManager.PROTOCOL_DNS_SD, this) }
+            .onFailure { onError() }
     }
 
     fun stop() {
@@ -25,6 +26,7 @@ class Discovery(ctx: Context, val onFound: (String, String, Int) -> Unit) :
     override fun onDiscoveryStopped(t: String) {}
 
     override fun onStartDiscoveryFailed(t: String, c: Int) {
+        onError()
         stop()
     }
 

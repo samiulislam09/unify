@@ -24,6 +24,8 @@ data class State(
     val nearby: Map<String, String> = emptyMap(),
     val status: Map<String, String> = emptyMap(),
     val message: String = "",
+    val diagnostics: Map<String, String> = emptyMap(),
+    val network: String = "",
     val active: Boolean = false,
     val revision: Int = 0,
 )
@@ -35,23 +37,63 @@ class Unify : Application() {
     val prefs by lazy { getSharedPreferences("preferences", MODE_PRIVATE) }
     val db by lazy { Room.databaseBuilder(this, Database::class.java, "unify.db").build().data() }
     val files by lazy { Transfers(this) }
+    val actions by lazy { com.unify.phone.Actions(this) }
+    val folders by lazy { com.unify.phone.Folders(this) }
+    var projection: com.unify.phone.ScreenService? = null
+
+    fun detach(id: String) {
+        if (actions.prompt.value?.peer == id) actions.prompt.value = null
+        folders.disconnect(id)
+        projection?.disconnect(id)
+    }
+
     val cm by lazy { getSystemService(ClipboardManager::class.java) }
     private val net by lazy { getSystemService(ConnectivityManager::class.java) }
-    private val discovery by lazy {
-        Discovery(this) { id, ip, port ->
-            scope.launch {
-                if (
-                    ui.value.active &&
-                        (ui.value.nearby.size < 48 || ui.value.nearby.containsKey(id))
-                ) {
-                    found[id] = ip to port
+    private var discovery: Discovery? = null
+    private var refreshNetwork: Job? = null
+    private var networkId: Network? = null
+    private var addresses = emptySet<String>()
+
+    private fun scan() {
+        discovery?.stop()
+        lateinit var current: Discovery
+        current =
+            Discovery(
+                this,
+                {
+                    scope.launch {
+                        if (discovery === current)
+                            note(
+                                "Discovery unavailable. Retrying saved addresses. Check local network access."
+                            )
+                    }
+                },
+            ) { id, ip, port ->
+                scope.launch {
+                    if (
+                        discovery !== current ||
+                            !ui.value.active ||
+                            (id !in found && found.size >= 48)
+                    )
+                        return@launch
+                    val changed = found.put(id, ip to port) != (ip to port)
                     ui.value = ui.value.copy(nearby = ui.value.nearby + (id to ip))
-                    connect(id)
+                    if (changed && !prefs.contains("vpn.$id")) {
+                        failures.remove(id)
+                        connect(id)
+                    }
                 }
             }
-        }
+        discovery = current
+        current.start()
     }
+
+    val releases by lazy { Releases(this) }
+    val vault by lazy { Vault(this) }
+    private val vaultIO = Dispatchers.IO.limitedParallelism(1)
     private var clock = ClipClock()
+    private var generation = 0L
+    private var processing: Job? = null
     private val pending = mutableMapOf<String, JSONObject>()
     private val found = mutableMapOf<String, Pair<String, Int>>()
     private val failures = mutableMapOf<String, Int>()
@@ -62,28 +104,85 @@ class Unify : Application() {
     private var focusCheck: Job? = null
     var initialized = false
     private val listener = ClipboardManager.OnPrimaryClipChangedListener { capture() }
-    private val network =
-        object : ConnectivityManager.NetworkCallback() {
-            override fun onAvailable(n: Network) {
-                scope.launch {
-                    if (!ui.value.active) return@launch
-                    found.clear()
-                    ui.value = ui.value.copy(nearby = emptyMap())
-                    discovery.stop()
-                    delay(700)
-                    if (ui.value.active) {
-                        discovery.start()
-                        ui.value.peers.forEach { connect(it.id) }
-                    }
-                }
+
+    private fun networkChanged(n: Network?, ips: Set<String>) {
+        if (!ui.value.active || (n == networkId && ips == addresses)) return
+        val initial = networkId == null
+        networkId = n
+        addresses = ips
+        refreshNetwork?.cancel()
+        discovery?.stop()
+        discovery = null
+        found.clear()
+        failures.clear()
+        retries.values.forEach { it.cancel() }
+        retries.clear()
+        // A different default route invalidates existing sockets. Do not interrupt
+        // a QR handshake when the first callback arrives after Start sync.
+        if (!initial) {
+            for ((id, l) in links.toMap()) {
+                l.stop()
+                links.remove(id)
+                detach(id)
+                files.disconnect(id)
             }
         }
+        ui.value =
+            ui.value.copy(
+                nearby = emptyMap(),
+                network = if (n == null) "No network" else status().optString("network"),
+                diagnostics = emptyMap(),
+                online = if (initial) ui.value.online else emptySet(),
+                status = if (initial) ui.value.status else emptyMap(),
+                message =
+                    if (n == null) "Waiting for a network"
+                    else if (!initial) "Network changed. Reconnecting…" else ui.value.message,
+            )
+        if (n != null)
+            refreshNetwork =
+                scope.launch {
+                    delay(450)
+                    scan()
+                    ui.value.peers.forEach { connect(it.id) }
+                }
+    }
+
+    private fun localIps(props: LinkProperties?) =
+        props
+            ?.linkAddresses
+            .orEmpty()
+            .mapNotNull { it.address.takeIf { ip -> ip.isSiteLocalAddress }?.hostAddress }
+            .toSet()
+
+    private val network =
+        object : ConnectivityManager.NetworkCallback() {
+            override fun onLinkPropertiesChanged(n: Network, props: LinkProperties) {
+                scope.launch { if (net.activeNetwork == n) networkChanged(n, localIps(props)) }
+            }
+
+            override fun onLost(n: Network) {
+                scope.launch { if (n == networkId) networkChanged(null, emptySet()) }
+            }
+        }
+
+    fun retryNow(id: String) {
+        if (!ui.value.active || id in ui.value.online) return
+        if (networkId == null) {
+            note("Join your computer’s network first.")
+            return
+        }
+        failures.remove(id)
+        links.remove(id)?.stop()
+        scan()
+        connect(id)
+    }
 
     override fun onCreate() {
         super.onCreate()
         scope.launch {
             try {
                 identity = withContext(Dispatchers.IO) { Identity() }
+                withContext(Dispatchers.IO) { files.pruneParts() }
                 val peers = db.peers()
                 peers.forEach { copies.permission(it.id, it.clipboard, 0) }
                 ui.value = ui.value.copy(peers = peers)
@@ -100,7 +199,10 @@ class Unify : Application() {
 
     fun toggle(key: String) {
         prefs.edit().putBoolean(key, !flag(key)).apply()
-        if (key == "clipboard" || key == "filter") {
+        if (key == "history" && !flag("history")) forgetClip()
+        if (key in listOf("clipboard", "filter", "images", "history")) {
+            generation++
+            processing?.cancel()
             pending.clear()
             copies.start(now())
         }
@@ -121,8 +223,9 @@ class Unify : Application() {
         copies.start(now())
         cm.addPrimaryClipChangedListener(listener)
         net.registerDefaultNetworkCallback(network)
-        if (net.activeNetwork == null) discovery.start()
-        ui.value.peers.forEach { connect(it.id) }
+        val n = net.activeNetwork
+        if (n != null) networkChanged(n, localIps(net.getLinkProperties(n)))
+        else ui.value = ui.value.copy(network = "No network")
     }
 
     fun stop() {
@@ -134,10 +237,19 @@ class Unify : Application() {
                 status = emptyMap(),
             )
         runCatching { net.unregisterNetworkCallback(network) }
+        generation++
+        processing?.cancel()
         focusCheck?.cancel()
         cm.removePrimaryClipChangedListener(listener)
-        discovery.stop()
+        refreshNetwork?.cancel()
+        networkId = null
+        addresses = emptySet()
+        discovery?.stop()
+        discovery = null
+        failures.clear()
+        ui.value = ui.value.copy(diagnostics = emptyMap(), network = "", message = "")
         links.values.forEach {
+            detach(it.id)
             it.stop()
             files.disconnect(it.id)
         }
@@ -170,24 +282,51 @@ class Unify : Application() {
     }
 
     fun connect(id: String) {
-        if (!initialized || !ui.value.active || id in links) return
+        if (!initialized || !ui.value.active || networkId == null || id in links) return
         var p = ui.value.peers.find { it.id == id } ?: return
         found[id]?.let {
             if ((failures[id] ?: 0) % 2 == 0) p = p.copy(host = it.first, port = it.second)
         }
+        prefs
+            .getString("vpn." + id, null)
+            ?.takeIf { it.isNotBlank() }
+            ?.let { p = p.copy(host = it) }
+        retries.remove(id)?.cancel()
+        ui.value =
+            ui.value.copy(diagnostics = ui.value.diagnostics + (id to "Connecting to ${p.host}…"))
         val link = Link(this, p)
         links[id] = link
         link.start()
     }
 
+    fun route(id: String, ip: String) {
+        if (ip.isNotBlank()) com.unify.security.localAddress(ip)
+        prefs.edit().putString("vpn." + id, ip.ifBlank { null }).apply()
+        links[id]?.let {
+            it.stop()
+            lost(id)
+        }
+        if (ui.value.active) connect(id)
+        refresh()
+    }
+
     fun connected(l: Link) {
         failures.remove(l.id)
+        retries.remove(l.id)?.cancel()
+        ui.value = ui.value.copy(diagnostics = ui.value.diagnostics - l.id)
+        val saved = ui.value.peers.firstOrNull { it.id == l.id }
+        if (saved != null && prefs.contains("vpn." + l.id)) l.peer = l.peer.copy(host = saved.host)
         save(l.peer)
+        folders.connect(l)
         ui.value =
             ui.value.copy(online = ui.value.online + l.id, message = "Connected to ${l.peer.name}")
     }
 
-    fun lost(id: String) {
+    fun lost(
+        id: String,
+        reason: String = "Connection closed. Check that Unify is running on your computer.",
+    ) {
+        detach(id)
         links.remove(id)
         files.disconnect(id)
         val p = ui.value.peers.find { it.id == id }
@@ -203,11 +342,16 @@ class Unify : Application() {
                 message = "Reconnecting to ${p.name}…",
             )
         val n = failures[id] ?: 0
-        failures[id] = n + 1
+        failures[id] = (n + 1).coerceAtMost(32)
+        val wait = backoff(n)
+        ui.value =
+            ui.value.copy(
+                diagnostics = ui.value.diagnostics + (id to "$reason Retrying automatically.")
+            )
         retries.remove(id)?.cancel()
         retries[id] =
             scope.launch {
-                delay(backoff(n))
+                delay(wait)
                 connect(id)
             }
     }
@@ -215,9 +359,13 @@ class Unify : Application() {
     fun save(p: Peer) {
         copies.permission(p.id, p.clipboard, now())
         ui.value = ui.value.copy(peers = ui.value.peers.filterNot { it.id == p.id } + p)
-        links[p.id]?.peer = p
+        val link = links[p.id]
+        val changed = link != null && link.peer.files != p.files
+        link?.peer = p
+        if (changed && link != null) folders.connect(link)
         if (!p.clipboard) pending.remove(p.id)
         if (!p.files) files.disconnect(p.id)
+        if (!p.calls) prefs.edit().remove("controlCalls." + p.id).apply()
         scope.launch { db.save(p) }
     }
 
@@ -227,6 +375,15 @@ class Unify : Application() {
             send("device.revoke")
             stop()
         }
+        detach(id)
+        folders.forget(id)
+        prefs
+            .edit()
+            .remove("typing." + id)
+            .remove("controlCalls." + id)
+            .remove("media." + id)
+            .remove("vpn." + id)
+            .apply()
         retries.remove(id)?.cancel()
         pending.remove(id)
         files.disconnect(id)
@@ -235,16 +392,18 @@ class Unify : Application() {
                 peers = ui.value.peers.filterNot { it.id == id },
                 online = ui.value.online - id,
                 status = ui.value.status - id,
+                diagnostics = ui.value.diagnostics - id,
                 message = "Device removed",
             )
         scope.launch { db.remove(id) }
     }
 
-    fun windowFocusChanged(hasFocus: Boolean) {
+    fun windowFocusChanged(hasFocus: Boolean, recover: Boolean = true) {
         focused = hasFocus
         focusCheck?.cancel()
         if (!hasFocus) return
         refresh()
+        if (!recover) return
         // Android does not replay callbacks missed while another app held focus.
         // Give the window manager time to grant clipboard access before checking.
         focusCheck =
@@ -254,11 +413,24 @@ class Unify : Application() {
             }
     }
 
+    fun sendFromTile(): String {
+        val was = focused
+        val before = processing
+        focused = true
+        try {
+            capture(recovering = true)
+        } finally {
+            focused = was
+        }
+        return if (before !== processing) "Checking the latest copy in Unify"
+        else "No eligible new copy from the last minute"
+    }
+
     private fun capture(recovering: Boolean = false) {
         if (
             !ui.value.active ||
                 !flag("clipboard") ||
-                ui.value.peers.none { it.clipboard } ||
+                (!flag("history") && ui.value.peers.none { it.clipboard }) ||
                 access(focused, isKeyboard(this)) == Access.ReceiveOnly
         )
             return
@@ -267,6 +439,7 @@ class Unify : Application() {
                     val description = cm.primaryClipDescription ?: return
                     if (recovering && !copies.fresh(description.timestamp, now())) return
                     if (!description.canForward()) {
+                        processing?.cancel()
                         pending.clear()
                         return
                     }
@@ -277,42 +450,146 @@ class Unify : Application() {
         val t = clip.description.timestamp.takeIf { it > 0 } ?: if (recovering) return else now()
         if (!copies.fresh(t, now())) return
         copies.observed(t)
+        if (!clip.description.canForward() || clip.itemCount != 1) return
+        val image = clip.description.hasMimeType("image/*") && clip.getItemAt(0).uri != null
+        processing?.cancel()
+        if (clip.getItemAt(0).uri?.authority == ImageProvider.AUTHORITY) return
+        ImageProvider.clear()
+        pending.clear()
+        if (image && !flag("images")) return
+        val session = generation
+        processing =
+            scope.launch {
+                val value =
+                    if (image) {
+                        val uri = clip.getItemAt(0).uri
+                        try {
+                            withContext(Dispatchers.IO) { imageFromUri(this@Unify, uri) }
+                        } catch (_: CancellationException) {
+                            return@launch
+                        } catch (_: Exception) {
+                            note("Image is unavailable. Try sharing it as a file.")
+                            return@launch
+                        }
+                    } else {
+                        val text = clip.plainText()
+                        if (text == null || !allowed(text, flag("filter"))) {
+                            pending.clear()
+                            if (recovering) note("Clipboard skipped by privacy or text rules")
+                            return@launch
+                        }
+                        ClipValue("text/plain", text)
+                    }
+                if (session == generation && ui.value.active && flag("clipboard")) publish(value, t)
+            }
+    }
+
+    private fun rememberClip(value: ClipValue) {
+        if (!flag("history")) return
+        scope.launch {
+            runCatching { withContext(vaultIO) { vault.save(value) } }
+                .onFailure { note("Clipboard history unavailable") }
+        }
+    }
+
+    fun pinClip(id: String) {
+        scope.launch {
+            runCatching { withContext(vaultIO) { vault.pin(id) } }
+                .onFailure { note("Pin limit reached or copy unavailable") }
+        }
+    }
+
+    fun forgetClip(id: String? = null) {
+        scope.launch {
+            runCatching { withContext(vaultIO) { vault.remove(id) } }
+                .onFailure { note("Could not clear clipboard history") }
+        }
+    }
+
+    private fun applyClip(value: ClipValue) {
+        val clip =
+            if (value.image) ImageProvider.clip(value.bytes()) else receivedClip(value.content)
+        cm.setPrimaryClip(clip)
+        if (!value.image) ImageProvider.clear()
+        pending.clear()
+    }
+
+    fun restoreClip(id: String, clean: Boolean = false) {
+        scope.launch {
+            runCatching {
+                    val source = withContext(vaultIO) { vault.load(id) }
+                    val v =
+                        if (clean && !source.image) source.copy(content = cleanCode(source.content))
+                        else source
+                    if (!flag("history")) return@launch
+                    processing?.cancel()
+                    clock = ClipClock()
+                    clock.accept(now(), uid(), v.content)
+                    applyClip(v)
+                    note("Copied from history")
+                }
+                .onFailure { note("Could not restore clipboard") }
+        }
+    }
+
+    private fun publish(v: ClipValue, t: Long) {
+        val key = uid()
+        if (!clock.accept(t, key, v.content)) return
+        rememberClip(v)
+        pending.clear()
         val targets = ui.value.peers.filter { it.clipboard && copies.eligible(it.id, t) }
         if (targets.isEmpty()) return
-        val s = clip.plainText()
-        if (!clip.description.canForward() || s == null || !allowed(s, flag("filter"))) {
-            pending.clear()
-            if (recovering) note("Clipboard skipped by privacy or text rules")
-            return
-        }
-        val key = uid()
-        if (!clock.accept(t, key, s)) return
         note(
             if (targets.any { it.id in ui.value.online }) "Sending clipboard…"
             else "Clipboard waiting for a connection"
         )
+        val payload = obj("mimeType" to v.mime, "content" to v.content, "hash" to hash(v.content))
         for (p in targets) {
-            val e =
-                event(
-                    identity.id,
-                    p.id,
-                    "clipboard.updated",
-                    obj("content" to s, "mimeType" to "text/plain", "hash" to hash(s)),
-                    key,
-                    t,
-                )
-            pending[p.id] = e
-            links[p.id]?.let { retry(it) }
+            val link = links[p.id]
+            if (v.image && link?.ready == true && !link.images) {
+                note("Update the computer for image sync")
+                continue
+            }
+            pending[p.id] = event(identity.id, p.id, "clipboard.updated", payload, key, t)
+            link?.let { retry(it) }
         }
         scope.launch {
-            delay(60000)
-            if (pending.entries.removeAll { it.value.optString("id") == key }) {
-                note(
-                    "Clipboard expired. Check the connection and clipboard permissions on both devices."
-                )
-            }
+            delay((t + 60000 - now()).coerceAtLeast(1))
+            if (pending.entries.removeAll { it.value.optString("id") == key })
+                note("Clipboard expired. Check sync settings on both devices.")
         }
     }
+
+    fun quickText(peer: String, text: String): Boolean {
+        val link = links[peer] ?: return false
+        if (
+            !link.ready ||
+                !link.peer.clipboard ||
+                !flag("clipboard") ||
+                !allowed(text, flag("filter"))
+        )
+            return false
+        val key = uid()
+        val e = ClipValue("text/plain", text).eventFor(identity.id, peer, key, now())
+        pending[peer] = e
+        retry(link)
+        note("Sending to " + link.peer.name)
+        scope.launch {
+            delay(60000)
+            if (pending[peer] === e) {
+                pending.remove(peer)
+                note("Clipboard delivery expired")
+            }
+        }
+        return true
+    }
+
+    fun pendingImage(l: Link, e: JSONObject) =
+        l.peer.clipboard &&
+            flag("images") &&
+            flag("clipboard") &&
+            pending[l.id] === e &&
+            e.getLong("timestamp") + 60000 > now()
 
     fun retry(l: Link) {
         val e = pending[l.id] ?: return
@@ -335,26 +612,38 @@ class Unify : Application() {
     fun receive(l: Link, e: JSONObject) {
         if (!l.peer.clipboard || !flag("clipboard")) return
         val d = e.getJSONObject("payload")
-        val s = d.getString("content")
+        val v = ClipValue(d.getString("mimeType"), d.getString("content"))
         val key = e.getString("id")
-        if (
-            d.optString("mimeType") != "text/plain" ||
-                !allowed(s, flag("filter")) ||
-                hash(s) != d.optString("hash")
-        )
-            return
-        if (clock.accept(e.getLong("timestamp"), key, s)) {
+        val t = e.getLong("timestamp")
+        if (v.image && (!flag("images") || !l.images || v.content.length > 16 * PIECE)) return
+        if (!v.image && (v.mime != "text/plain" || !allowed(v.content, flag("filter")))) return
+        val session = generation
+        scope.launch {
             try {
-                cm.setPrimaryClip(receivedClip(s))
-                pending.clear()
-                note("Received clipboard text")
+                if (v.image)
+                    withContext(Dispatchers.Default) {
+                        require(hash(v.content) == d.optString("hash"))
+                        verifyImage(v.bytes())
+                    }
+                else if (hash(v.content) != d.optString("hash")) return@launch
+                if (session != generation || !l.ready || !l.peer.clipboard || !flag("clipboard"))
+                    return@launch
+                if (clock.accept(t, key, v.content)) {
+                    try {
+                        applyClip(v)
+                    } catch (_: Exception) {
+                        clock = ClipClock()
+                        note("Android denied clipboard access")
+                        return@launch
+                    }
+                    rememberClip(v)
+                    note(if (v.image) "Received clipboard image" else "Received clipboard text")
+                }
+                l.send("clipboard.ack", obj("eventId" to key))
             } catch (_: Exception) {
-                clock = ClipClock()
-                note("Android denied clipboard access")
-                return
+                note("Invalid clipboard image")
             }
         }
-        l.send("clipboard.ack", obj("eventId" to key))
     }
 
     fun remote(id: String, d: JSONObject) {

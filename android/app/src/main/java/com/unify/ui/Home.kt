@@ -29,7 +29,7 @@ import java.util.Date
 import kotlinx.coroutines.launch
 
 @Composable
-private fun Panel(content: @Composable ColumnScope.() -> Unit) {
+internal fun Panel(content: @Composable ColumnScope.() -> Unit) {
     Surface(
         color = MaterialTheme.colorScheme.surface,
         shape = RoundedCornerShape(24.dp),
@@ -44,17 +44,17 @@ private fun Panel(content: @Composable ColumnScope.() -> Unit) {
 }
 
 @Composable
-private fun Heading(text: String) {
+internal fun Heading(text: String) {
     Text(text, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
 }
 
 @Composable
-private fun Hint(text: String) {
+internal fun Hint(text: String) {
     Text(text, color = MaterialTheme.colorScheme.onSurfaceVariant, fontSize = 14.sp)
 }
 
 @Composable
-private fun Option(name: String, on: Boolean, toggle: () -> Unit) {
+internal fun Option(name: String, on: Boolean, toggle: () -> Unit) {
     Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
         Text(name, Modifier.weight(1f))
         Switch(checked = on, onCheckedChange = { toggle() })
@@ -96,7 +96,9 @@ fun Home(a: MainActivity, app: Unify) {
         rememberLauncherForActivityResult(OpenMultipleDocuments()) { uris ->
             app.files.offer(target, uris)
         }
-    LaunchedEffect(a.shared) { if (a.shared.isNotEmpty()) page = 1 }
+    LaunchedEffect(a.shared, a.sharedText) {
+        if (a.shared.isNotEmpty() || a.sharedText.isNotEmpty()) page = 1
+    }
     val dark = isSystemInDarkTheme()
     val colors =
         if (dark)
@@ -156,6 +158,33 @@ fun Home(a: MainActivity, app: Unify) {
                             color = colors.primary,
                         )
                     }
+                    val prompt by app.actions.prompt.collectAsStateWithLifecycle()
+                    prompt?.let { item ->
+                        Panel {
+                            Heading(item.title)
+                            Text(item.value)
+                            Row {
+                                Button(
+                                    onClick = {
+                                        runCatching { item.open(a) }
+                                            .onSuccess { app.actions.prompt.value = null }
+                                            .onFailure { app.note("No compatible app") }
+                                    }
+                                ) {
+                                    Text(if (item.dial) "Open dialer" else "Open link")
+                                }
+                                TextButton(onClick = { app.actions.prompt.value = null }) {
+                                    Text("Dismiss")
+                                }
+                            }
+                        }
+                    }
+                    app.projection?.let { session ->
+                        Panel {
+                            Heading("Sharing your screen")
+                            Button(onClick = { session.end() }) { Text("Stop sharing") }
+                        }
+                    }
                     if (state.message.isNotEmpty()) Hint(state.message)
                     if (!state.active)
                         Panel {
@@ -164,7 +193,7 @@ fun Home(a: MainActivity, app: Unify) {
                                 if (state.peers.isEmpty()) "Connect your devices" else "Resume sync"
                             )
                             Hint(
-                                "Use your local network to share files and clipboard text. A visible service keeps your connections open."
+                                "Use your local network to share files and clipboard content. A visible service keeps your connections open."
                             )
                             Button(onClick = { start() }) { Text("Start sync") }
                         }
@@ -176,13 +205,13 @@ fun Home(a: MainActivity, app: Unify) {
                                     val automatic = isKeyboard(a)
                                     Hint(
                                         when {
-                                            !app.flag("clipboard") -> "Text sync is off."
+                                            !app.flag("clipboard") -> "Clipboard sync is off."
                                             state.peers.none { it.clipboard } ->
                                                 "Allow clipboard access in Device permissions."
                                             automatic ->
                                                 "Unify Keyboard is selected. Copies can sync in the background."
                                             else ->
-                                                "Copy text, then open Unify within a minute to sync it. Your current keyboard keeps background copies private."
+                                                "After copying, open Unify within a minute to sync the latest clipboard item."
                                         }
                                     )
                                     TextButton(onClick = { page = 2 }) {
@@ -228,42 +257,61 @@ fun Home(a: MainActivity, app: Unify) {
                                     )
                                 }
                             state.peers.forEach { p ->
-                                Panel {
-                                    Heading(p.name)
-                                    Hint(
-                                        p.os +
-                                            "  ·  " +
-                                            if (p.id in state.online) state.status[p.id] ?: "Online"
-                                            else "Last seen " + Date(p.seen)
-                                    )
-                                    TextButton(
-                                        onClick = { expanded = if (expanded == p.id) "" else p.id }
-                                    ) {
-                                        Text("Device permissions")
-                                    }
-                                    if (expanded == p.id) {
-                                        Option("Clipboard", p.clipboard) {
-                                            app.save(p.copy(clipboard = !p.clipboard))
-                                        }
-                                        Option("Files", p.files) {
-                                            app.save(p.copy(files = !p.files))
-                                        }
-                                        if (p.files)
-                                            Option("Auto-accept files", p.auto) {
-                                                app.save(p.copy(auto = !p.auto))
+                                key(p.id) {
+                                    Panel {
+                                        Heading(p.name)
+                                        Hint(
+                                            p.os +
+                                                "  ·  " +
+                                                if (p.id in state.online)
+                                                    state.status[p.id] ?: "Online"
+                                                else "Last seen " + Date(p.seen)
+                                        )
+                                        TextButton(
+                                            onClick = {
+                                                expanded = if (expanded == p.id) "" else p.id
                                             }
-                                        Option("Notifications and replies", p.alerts) {
-                                            app.save(p.copy(alerts = !p.alerts))
+                                        ) {
+                                            Text("Device permissions")
                                         }
-                                        Option("Call state", p.calls) {
-                                            app.save(p.copy(calls = !p.calls))
+                                        if (state.active && p.id !in state.online) {
+                                            Hint(
+                                                if (state.network == "No network")
+                                                    "Waiting for Wi-Fi"
+                                                else
+                                                    state.diagnostics[p.id]
+                                                        ?: "Looking for your computer…"
+                                            )
+                                            TextButton(onClick = { app.retryNow(p.id) }) {
+                                                Text("Retry now")
+                                            }
                                         }
-                                        Option("Ring this phone", p.ring) {
-                                            app.save(p.copy(ring = !p.ring))
-                                        }
-                                        Hint("Identity  " + p.id)
-                                        TextButton(onClick = { remove = p.id }) {
-                                            Text("Remove device", color = colors.error)
+                                        PhoneTools(app, p)
+                                        if (expanded == p.id) {
+                                            Option("Clipboard", p.clipboard) {
+                                                app.save(p.copy(clipboard = !p.clipboard))
+                                            }
+                                            Option("Files", p.files) {
+                                                app.save(p.copy(files = !p.files))
+                                            }
+                                            if (p.files)
+                                                Option("Auto-accept files", p.auto) {
+                                                    app.save(p.copy(auto = !p.auto))
+                                                }
+                                            Option("Notifications and replies", p.alerts) {
+                                                app.save(p.copy(alerts = !p.alerts))
+                                            }
+                                            Option("Call state", p.calls) {
+                                                app.save(p.copy(calls = !p.calls))
+                                            }
+                                            Option("Ring this phone", p.ring) {
+                                                app.save(p.copy(ring = !p.ring))
+                                            }
+                                            ExtraPermissions(app, p)
+                                            Hint("Identity  " + p.id)
+                                            TextButton(onClick = { remove = p.id }) {
+                                                Text("Remove device", color = colors.error)
+                                            }
                                         }
                                     }
                                 }
@@ -294,31 +342,69 @@ fun Home(a: MainActivity, app: Unify) {
                         }
                         1 -> {
                             Panel {
-                                Heading("Send files")
+                                Heading(
+                                    if (a.shared.isNotEmpty() || a.sharedText.isNotEmpty())
+                                        "Quick Share"
+                                    else "Send files"
+                                )
+                                if (a.sharedText.isNotEmpty())
+                                    Text(a.sharedText.take(160), maxLines = 3)
+                                if (a.shared.isNotEmpty()) ShareNames(a.shared)
+                                val targets =
+                                    state.peers.filter {
+                                        it.id in state.online &&
+                                            if (a.sharedText.isEmpty()) it.files
+                                            else it.clipboard && app.flag("clipboard")
+                                    }
                                 Hint(
-                                    if (a.shared.isEmpty())
+                                    if (targets.isEmpty())
+                                        "Connect a computer and allow sharing on both devices."
+                                    else if (a.sharedText.isNotEmpty())
+                                        if (com.unify.phone.webLink(a.sharedText))
+                                            "Choose a computer to review the link."
+                                        else "Choose whose clipboard to replace."
+                                    else if (a.shared.isEmpty())
                                         "Choose a connected computer. Downloads go to Download/Unify."
                                     else "Share ${a.shared.size} files with a connected computer."
                                 )
-                                state.peers
-                                    .filter { it.id in state.online && it.files }
-                                    .forEach { p ->
-                                        Button(
-                                            onClick = {
-                                                if (a.shared.isEmpty()) {
-                                                    target = p.id
-                                                    picker.launch(arrayOf("*/*"))
-                                                } else {
-                                                    app.files.offer(p.id, a.shared)
-                                                    a.shared = emptyList()
-                                                }
+                                targets.forEach { p ->
+                                    Button(
+                                        onClick = {
+                                            if (a.sharedText.isNotEmpty()) {
+                                                if (
+                                                    if (
+                                                        com.unify.phone.webLink(a.sharedText) &&
+                                                            app.links[p.id]?.phone == true
+                                                    )
+                                                        app.links[p.id]?.send(
+                                                            "phone.link",
+                                                            com.unify.protocol.obj(
+                                                                "value" to a.sharedText
+                                                            ),
+                                                        ) == true
+                                                    else app.quickText(p.id, a.sharedText)
+                                                )
+                                                    a.sharedText = ""
+                                                else app.note("Check clipboard permissions")
+                                            } else if (a.shared.isEmpty()) {
+                                                target = p.id
+                                                picker.launch(arrayOf("*/*"))
+                                            } else {
+                                                app.files.offer(p.id, a.shared)
+                                                a.shared = emptyList()
                                             }
-                                        ) {
-                                            Text(p.name)
                                         }
+                                    ) {
+                                        Text(p.name)
                                     }
-                                if (a.shared.isNotEmpty())
-                                    TextButton(onClick = { a.shared = emptyList() }) {
+                                }
+                                if (a.shared.isNotEmpty() || a.sharedText.isNotEmpty())
+                                    TextButton(
+                                        onClick = {
+                                            a.shared = emptyList()
+                                            a.sharedText = ""
+                                        }
+                                    ) {
                                         Text("Clear selection")
                                     }
                             }
@@ -362,9 +448,15 @@ fun Home(a: MainActivity, app: Unify) {
                         2 -> {
                             Panel {
                                 Heading("Universal clipboard")
-                                Option("Sync text", app.flag("clipboard")) {
+                                Option("Clipboard sync", app.flag("clipboard")) {
                                     app.toggle("clipboard")
                                 }
+                                Option("Include images", app.flag("images")) {
+                                    app.toggle("images")
+                                }
+                                Hint(
+                                    "Enable images on both devices. Images may be resized and are not scanned for secrets."
+                                )
                                 Option("Filter likely secrets", app.flag("filter")) {
                                     app.toggle("filter")
                                 }
@@ -374,6 +466,15 @@ fun Home(a: MainActivity, app: Unify) {
                                     else
                                         "Keep your usual keyboard and return to Unify within a minute of copying. Tap the running notification to open it. For background sending, select Unify Keyboard below."
                                 )
+                            }
+                            Panel {
+                                Heading("Send Clipboard tile")
+                                Hint(
+                                    "Edit Android Quick Settings and add Send Clipboard. After copying, tap the tile within one minute to share with connected clipboard devices without switching keyboards."
+                                )
+                            }
+                            ClipboardShelf(app)
+                            Panel {
                                 Heading("Enhanced clipboard")
                                 Hint(
                                     "Optional basic Latin keyboard. It replaces your usual keyboard while selected. It does not record keystrokes. Use Switch to change back. Shizuku is unsupported."
@@ -452,7 +553,7 @@ fun Home(a: MainActivity, app: Unify) {
                                         Text("Allow phone state")
                                     }
                                 Hint(
-                                    "Ringing, active and ended only. Enable call state per device. Call audio, controls and SMS are unavailable."
+                                    "Allow call state for your computer under Devices. Optional call controls depend on Android and carrier support. Audio stays on the phone."
                                 )
                             }
                         }
@@ -460,7 +561,13 @@ fun Home(a: MainActivity, app: Unify) {
                             Panel {
                                 Heading("Background sync")
                                 Option("Keep service running", state.active) {
-                                    if (state.active) a.stopService(intent) else start()
+                                    if (state.active) {
+                                        app.prefs.edit().putBoolean("running", false).apply()
+                                        a.stopService(intent)
+                                    } else start()
+                                }
+                                Option("Resume sync after reboot", app.flag("boot")) {
+                                    app.toggle("boot")
                                 }
                                 if (
                                     android.os.Build.VERSION.SDK_INT >= 33 &&
@@ -470,7 +577,7 @@ fun Home(a: MainActivity, app: Unify) {
                                         Text("Allow service notifications")
                                     }
                                 Hint(
-                                    "If sync stops when locked, check battery optimization. Start sync again after a reboot."
+                                    "Resume only if sync was running before restart. If sync stops while locked, check battery settings."
                                 )
                                 TextButton(
                                     onClick = {
@@ -483,7 +590,56 @@ fun Home(a: MainActivity, app: Unify) {
                                 }
                             }
                             Panel {
+                                Heading("Updates · " + app.releases.installed)
+                                val status by app.releases.status.collectAsStateWithLifecycle()
+                                Option("Check GitHub on launch", app.flag("updates")) {
+                                    app.toggle("updates")
+                                    if (app.flag("updates")) app.releases.check()
+                                }
+                                Hint(
+                                    status.ifBlank {
+                                        "Check at most once a day. Review and install Android updates manually."
+                                    }
+                                )
+                                Row {
+                                    TextButton(onClick = { app.releases.check(true) }) {
+                                        Text("Check now")
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            runCatching {
+                                                    a.startActivity(
+                                                        Intent(
+                                                            Intent.ACTION_VIEW,
+                                                            android.net.Uri.parse(RELEASES),
+                                                        )
+                                                    )
+                                                }
+                                                .onFailure { app.note("Browser unavailable") }
+                                        }
+                                    ) {
+                                        Text("View releases")
+                                    }
+                                }
+                            }
+                            Panel {
                                 Heading("Security & diagnostics")
+                                Hint(
+                                    if (!state.active) "Sync paused. Turn on Keep service running."
+                                    else "Network · " + state.network
+                                )
+                                if (state.active && state.network == "Cellular")
+                                    Hint(
+                                        "Join the same Wi-Fi as your computer, or use your configured VPN."
+                                    )
+                                if (
+                                    state.active &&
+                                        state.peers.isNotEmpty() &&
+                                        state.online.isEmpty()
+                                )
+                                    Hint(
+                                        "Open Unify on your computer. Guest Wi-Fi can block connections. Check TCP 46017 and 46018."
+                                    )
                                 Hint(
                                     "Only accept codes shown on your own computers. Remove a device under Devices to end its access."
                                 )
@@ -493,7 +649,7 @@ fun Home(a: MainActivity, app: Unify) {
                                     "Discovered ${state.nearby.size}  ·  Trusted ${state.peers.size}  ·  Online ${state.online.size}"
                                 )
                                 Hint(
-                                    "No cloud account. Clipboard text stays in memory for up to a minute while awaiting delivery."
+                                    "No cloud account. Pending copies expire in a minute. Optional history is encrypted locally."
                                 )
                             }
                         }

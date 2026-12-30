@@ -12,7 +12,7 @@ cd desktop/src-tauri
 cargo test --no-run --locked
 invite=target/android-test.unify
 [[ ! -e "$invite" ]] || { echo "An earlier test invitation still exists. Check for a running test."; exit 1; }
-cargo test --locked android_loopback -- --ignored &
+cargo test --locked android_loopback -- --ignored --nocapture &
 server=$!
 for n in {1..60}; do
   [[ -s "$invite" ]] && break
@@ -21,7 +21,7 @@ done
 [[ -s "$invite" ]] || { echo "Test service unavailable"; exit 1; }
 device shell 'run-as com.unify mkdir -p files'
 device shell 'run-as com.unify sh -c "cat > files/android-test.unify"' < "$invite"
-result=$(device shell am instrument -w -e class com.unify.InteropTest com.unify.test/androidx.test.runner.AndroidJUnitRunner)
+result=$(device shell am instrument -w -e phone "${UNIFY_PHONE_TEST:-0}" -e class com.unify.InteropTest com.unify.test/androidx.test.runner.AndroidJUnitRunner)
 echo "$result"
 wait "$server"
 grep -Fq 'OK (1 test)' <<< "$result"

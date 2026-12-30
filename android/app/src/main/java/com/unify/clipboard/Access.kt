@@ -25,15 +25,16 @@ fun isKeyboard(context: Context) =
 
 private const val REMOTE = "com.unify.clipboard.RECEIVED"
 
-fun receivedClip(text: String) =
-    ClipData.newPlainText("Unify", text).apply {
-        description.extras = PersistableBundle().apply { putBoolean(REMOTE, true) }
-    }
+fun receivedClip(text: String) = ClipData.newPlainText("Unify", text).markReceived()
+
+fun ClipData.markReceived() = apply {
+    description.extras = PersistableBundle().apply { putBoolean(REMOTE, true) }
+}
 
 fun ClipDescription.canForward(): Boolean =
     extras?.getBoolean("android.content.extra.IS_SENSITIVE") != true &&
         extras?.getBoolean(REMOTE) != true &&
-        (hasMimeType("text/plain") || hasMimeType("text/html"))
+        (hasMimeType("text/plain") || hasMimeType("text/html") || hasMimeType("image/*"))
 
 fun ClipData.plainText(): String? = if (itemCount == 1) getItemAt(0).text?.toString() else null
 

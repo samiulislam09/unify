@@ -5,19 +5,37 @@ pub async fn request(
     action: String,
     args: Value,
 ) -> Result<Value, String> {
+    if action == "check_update" || action == "install_update" {
+        let target = if action == "install_update" {
+            Some(args["version"].as_str().ok_or("missing version")?)
+        } else {
+            None
+        };
+        return h
+            .updates
+            .run(&h, target)
+            .await
+            .map(|_| Value::Null)
+            .map_err(|_| "Updater unavailable".into());
+    }
     perform(h.inner().clone(), &action, args)
         .map_err(|_| "Action unavailable. Check the device, permission and connection.".into())
 }
 fn perform(h: Arc<Hub>, act: &str, a: Value) -> Result<Value> {
     let id = a["id"].as_str().unwrap_or("");
     match act {
+        "phone" => return phone::command(&h, id, &a),
+        "rescan" => {
+            h.rescan();
+            h.note("Refreshing local discovery and retrying offline computers");
+        }
         "state" => {
             let db = h.db.lock();
             let live = h.live.lock();
             let pair = h.pairing.lock();
-            let peers:Vec<_>=db.peers.values().map(|p|json!({"device":p,"online":live.contains_key(&p.id),"status":live.get(&p.id).map(|s|&s.status)})).collect();
+            let peers:Vec<_>=db.peers.values().map(|p|json!({"device":p,"heartbeat":live.get(&p.id).map(|s|s.at),"online":live.contains_key(&p.id),"status":live.get(&p.id).map(|s|&s.status)})).collect();
             return Ok(
-                json!({"name":h.name,"id":h.me.id,"peers":peers,"ips":h.bound.lock().keys().cloned().collect::<Vec<_>>(),"settings":db.settings,"pending":pair.pending.as_ref().map(|r|&r.peer),"invite":pair.offer.as_ref().filter(|o|o.expires>now()),"activity":*h.activity.lock(),"inbox":*h.inbox.lock(),"jobs":h.jobs.lock().values().cloned().collect::<Vec<_>>(),"history":db.history()?,"nearby":h.found.lock().len()}),
+                json!({"version":env!("CARGO_PKG_VERSION"),"update":*h.updates.status.lock(),"discovery":h.discovery_ok.load(std::sync::atomic::Ordering::Relaxed),"bindErrors":*h.bind_errors.lock(),"os":std::env::consts::OS,"explorer":quick_share::enabled(),"quick":!h.share.lock().is_empty(),"revision":db.revision,"name":h.name,"id":h.me.id,"peers":peers,"ips":h.bound.lock().keys().cloned().collect::<Vec<_>>(),"settings":db.settings,"pending":pair.pending.as_ref().map(|r|&r.peer),"invite":pair.offer.as_ref().filter(|o|o.expires>now()),"activity":*h.activity.lock(),"inbox":*h.inbox.lock(),"jobs":h.jobs.lock().values().cloned().collect::<Vec<_>>(),"history":db.history()?,"nearby":h.found.lock().len()}),
             );
         }
         "invite" => {
@@ -110,13 +128,34 @@ fn perform(h: Arc<Hub>, act: &str, a: Value) -> Result<Value> {
         }
         "settings" => {
             let s: Settings = serde_json::from_value(a["settings"].clone())?;
+            let old = h.db.lock().settings.clone();
+            if old.shortcut != s.shortcut {
+                phone::shortcut(h.app.as_ref().context("app")?, s.shortcut)?;
+            }
             h.db.lock().configure(s.clone())?;
+            if old.vpn && !s.vpn {
+                h.live.lock().clear();
+                h.phones.lock().clear();
+            }
             h.out.lock().clear();
             if !s.alerts {
                 h.inbox.lock().clear()
             }
         }
         "revoke" => h.revoke(id)?,
+        "take_share" => return Ok(json!(std::mem::take(&mut *h.share.lock()))),
+        #[cfg(windows)]
+        "explorer" => quick_share::configure(a["enabled"] == true)?,
+        "smart" => smart::action(
+            &h,
+            id,
+            a["kind"].as_str().unwrap_or(""),
+            a["target"].as_str().unwrap_or(""),
+        )?,
+        "clips" => return Ok(json!(h.db.lock().entries(id)?)),
+        "forget_clip" => h.db.lock().discard(id)?,
+        "pin_clip" => h.db.lock().pin(id)?,
+        "copy_clip" => h.restore(id)?,
         "clear_history" => h.db.lock().clear_history()?,
         "permission" => {
             let mut db = h.db.lock();
@@ -135,6 +174,9 @@ fn perform(h: Arc<Hub>, act: &str, a: Value) -> Result<Value> {
                 h.out.lock().remove(id);
             }
             if !p.files {
+                if let Some(phone) = h.phones.lock().get_mut(id) {
+                    phone.close_folder();
+                }
                 file_transfer::disconnect(&h, id)
             }
             if !p.alerts {
